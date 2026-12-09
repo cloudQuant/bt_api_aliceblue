@@ -1,0 +1,1266 @@
+"""Single-attempt `DirectWriteProviderPort` for Aliceblue (`ALICEBLUE___STK`).
+
+Enforces L0 write-safety and Aliceblue ANT A3 / SEBI regulatory invariants:
+1. Atomically consumes `WriteAdmissionGrant.consume(expected_generation=...)` ONCE before wire I/O.
+2. Never auto-fills `placeorder` responses: official `POST /open-api/od/v1/orders/placeorder`
+   returns ONLY `[{"brokerOrderId": "...", "requestTime": "..."}]` without execution status, so new
+   orders project as `OrderLifecycleStatus.SUBMITTED` (`filled_quantity=0`), never fake `FILLED`.
+3. Enforces SEBI Retail Algo Framework (effective 1st April 2026): `OrderType.MARKET` is rejected
+   pre-dispatch with `DEFINITE_REJECT` (`SEBI_MARKET_ORDER_PROHIBITED`) unless
+   `venue_extensions["allow_legacy_market_order"]` is explicitly `True`.
+4. Supports atomic order modification via `POST /open-api/od/v1/orders/modify`
+   (`amend_semantics="amend_atomic"`).
+5. Maps `AmbiguousWriteError`, post-wire timeouts/HTTP 5xx, and `EC003` ("An error occurred.
+   Please try again later.") to `WriteStatus.EXECUTION_UNKNOWN` (`execution_unknown=True`) without
+   retrying, while mapping `EC097` (static IP restriction) and `EC8xx`/`EC9xx` validation failures
+   to `WriteStatus.DEFINITE_REJECT`.
+"""
+
+from __future__ import annotations
+
+import inspect
+import json
+import threading
+from collections import OrderedDict
+from collections.abc import Callable, Mapping
+from datetime import UTC, datetime
+from decimal import Decimal
+from typing import Any
+
+from bt_api_base.contracts.errors import (
+    AmbiguousWriteError,
+    CapabilityNotSupportedError,
+    ContractError,
+    UnsupportedQuantityConversionError,
+    WriteAdmissionDeniedError,
+)
+from bt_api_base.contracts.models import (
+    AmendOrderRequest,
+    CancelOrderRequest,
+    InstrumentSpec,
+    OrderLifecycleStatus,
+    OrderRequest,
+    OrderSide,
+    OrderSnapshot,
+    OrderType,
+    PositionEffect,
+    QuantityUnit,
+    TimeInForce,
+)
+from bt_api_base.contracts.write_safety import (
+    NativeOrderIdentity,
+    WriteAdmissionGrant,
+    WriteOutcome,
+    WriteStatus,
+)
+from bt_api_base.error import UnifiedRateLimitError
+from bt_api_base.exceptions import RequestFailedError
+
+from bt_api_aliceblue.containers import extract_aliceblue_order_row
+from bt_api_aliceblue.errors import (
+    classify_aliceblue_error,
+    extract_aliceblue_error_from_exception,
+    is_aliceblue_payload_success,
+    redact_aliceblue_sensitive_data,
+)
+from bt_api_aliceblue.feeds.stock import AliceBlueRequestDataStock
+from bt_api_aliceblue.normalization import (
+    derive_aliceblue_order_tag,
+    parse_aliceblue_timestamp_utc,
+    resolve_order_quantity,
+    to_decimal,
+    validate_aliceblue_quantity_unit,
+)
+from bt_api_aliceblue.symbol_codec import AliceBlueSymbolCodec
+
+__all__ = [
+    "ALICEBLUE_MAX_CLIENT_ORDER_ID_LEN",
+    "ALICEBLUE_MAX_TRACKED_ORDERS",
+    "AliceBlueDirectWriteProvider",
+    "create_aliceblue_direct_write_provider",
+    "map_aliceblue_lifecycle_status",
+    "project_aliceblue_order_snapshot",
+]
+
+ALICEBLUE_MAX_CLIENT_ORDER_ID_LEN = 128
+ALICEBLUE_MAX_TRACKED_ORDERS = 10_000
+_ACTIVE_STATUSES: frozenset[OrderLifecycleStatus] = frozenset(
+    {
+        OrderLifecycleStatus.SUBMITTED,
+        OrderLifecycleStatus.OPEN,
+        OrderLifecycleStatus.PARTIALLY_FILLED,
+    }
+)
+_ALLOWED_RAW_WRITES: frozenset[str] = frozenset(
+    {
+        "place_order",
+        "make_order",
+        "modify_order",
+        "cancel_order",
+        "exit_bracket_order",
+        "place_gtt_order",
+        "modify_gtt_order",
+        "cancel_gtt_order",
+        "square_off_position",
+        "convert_position",
+    }
+)
+
+
+def _clean_id(raw: object) -> str | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    text = str(raw).strip()
+    return text if (text and text != "--") else None
+
+
+def map_aliceblue_lifecycle_status(
+    raw_status: Any,
+    *,
+    filled_qty: Decimal,
+    orig_qty: Decimal,
+    is_place_ack: bool = False,
+) -> OrderLifecycleStatus:
+    """Map official Aliceblue `orderStatus` (`OPEN`, `COMPLETE`, `REJECTED`, `CANCELLED`, etc.)."""
+    if is_place_ack and (raw_status is None or not str(raw_status).strip()):
+        return OrderLifecycleStatus.SUBMITTED
+
+    text = str(raw_status or "").strip().upper()
+    if text in {"CANCELLED", "CANCELED"}:
+        return OrderLifecycleStatus.CANCELED
+    if text in {"COMPLETE", "COMPLETED", "TRADED", "FILLED"}:
+        return OrderLifecycleStatus.FILLED
+    if text in {"PARTIAL", "PARTIALLY FILLED", "PARTIALLY_FILLED"}:
+        return OrderLifecycleStatus.PARTIALLY_FILLED
+    if text in {"REJECTED", "ERROR", "FAILED"}:
+        return OrderLifecycleStatus.REJECTED
+    if text == "EXPIRED":
+        return OrderLifecycleStatus.EXPIRED
+    if text in {"PUT ORDER REQ RECEIVED", "VALIDATION PENDING", "OPEN PENDING", "SUBMITTED"}:
+        return OrderLifecycleStatus.SUBMITTED
+    if text in {
+        "OPEN",
+        "NEW",
+        "PENDING",
+        "TRIGGER PENDING",
+        "MODIFY PENDING",
+        "MODIFY VALIDATION PENDING",
+        "CANCEL PENDING",
+        "AFTER MARKET ORDER REQ RECEIVED",
+        "AMO REQ RECEIVED",
+    }:
+        if filled_qty > Decimal("0"):
+            if orig_qty > Decimal("0") and filled_qty >= orig_qty:
+                return OrderLifecycleStatus.FILLED
+            return OrderLifecycleStatus.PARTIALLY_FILLED
+        return OrderLifecycleStatus.OPEN
+    if text == "UNKNOWN":
+        return OrderLifecycleStatus.EXECUTION_UNKNOWN
+    return OrderLifecycleStatus.SUBMITTED if is_place_ack else OrderLifecycleStatus.OPEN
+
+
+def _map_order_type(raw_type: Any, fallback: OrderType | None = None) -> OrderType:
+    text = str(raw_type or "").strip().upper()
+    if text in {"LIMIT", "L"}:
+        return OrderType.LIMIT
+    if text in {"MARKET", "MKT", "M"}:
+        return OrderType.MARKET
+    if text in {"SL", "STOP_LIMIT", "STOPLOSS"}:
+        return OrderType.STOP_LIMIT
+    if text in {"SLM", "SL-M", "STOP_MARKET"}:
+        return OrderType.STOP_MARKET
+    return fallback if fallback is not None else OrderType.LIMIT
+
+
+def project_aliceblue_order_snapshot(
+    payload: Mapping[str, Any],
+    *,
+    route: str,
+    account_id: str,
+    codec: AliceBlueSymbolCodec,
+    symbol_fallback: str,
+    fallback_order_id: str | None = None,
+    client_order_id: str | None = None,
+    strategy_id: str | None = None,
+    fallback_side: OrderSide = OrderSide.BUY,
+    fallback_order_type: OrderType | None = None,
+    fallback_qty: Decimal | None = None,
+    fallback_quantity_unit: QuantityUnit = "shares",
+    fallback_price: Decimal | None = None,
+    fallback_filled_qty: Decimal | None = None,
+    fallback_avg_fill_price: Decimal | None = None,
+    position_effect: PositionEffect = PositionEffect.AUTO,
+    force_status: OrderLifecycleStatus | None = None,
+    is_place_ack: bool = False,
+) -> OrderSnapshot:
+    """Project an Aliceblue order ack, orderbook row, or WS `om` frame into an `OrderSnapshot`."""
+    row = extract_aliceblue_order_row(payload, target_order_id=fallback_order_id)
+    exch = str(row.get("exchange") or row.get("exch") or "").strip().upper()
+    inst_id = row.get("instrumentId") or row.get("token")
+    raw_sym = (
+        f"{exch}:{inst_id}"
+        if (exch and inst_id not in (None, "", 0, "0"))
+        else symbol_fallback
+    )
+    try:
+        canon_sym = codec.to_canonical_symbol(raw_sym)
+    except Exception:
+        canon_sym = codec.to_canonical_symbol(symbol_fallback)
+
+    oid = (
+        _clean_id(row.get("brokerOrderId"))
+        or _clean_id(row.get("orderNo"))
+        or _clean_id(row.get("norenordno"))
+        or _clean_id(fallback_order_id)
+        or ""
+    )
+
+    tag_val = _clean_id(row.get("orderTag")) or _clean_id(row.get("remarks"))
+    eff_coid = client_order_id or tag_val
+
+    side_raw = str(
+        row.get("transactionType") or row.get("transType") or row.get("trantype") or ""
+    ).strip().upper()
+    if side_raw in {"SELL", "S"}:
+        side = OrderSide.SELL
+    elif side_raw in {"BUY", "B"}:
+        side = OrderSide.BUY
+    else:
+        side = fallback_side
+
+    o_type = _map_order_type(
+        row.get("orderType") or row.get("priceType") or row.get("prctyp"),
+        fallback_order_type,
+    )
+
+    raw_orig = row.get("quantity") if row.get("quantity") is not None else row.get("qty")
+    orig_qty = (
+        to_decimal(raw_orig, "0")
+        if raw_orig is not None
+        else (fallback_qty if fallback_qty is not None else Decimal("0"))
+    )
+
+    raw_filled = (
+        row.get("filledQuantity")
+        if row.get("filledQuantity") is not None
+        else (row.get("fillshares") if row.get("fillshares") is not None else row.get("flqty"))
+    )
+    filled_qty = (
+        to_decimal(raw_filled, "0")
+        if raw_filled is not None
+        else (fallback_filled_qty if fallback_filled_qty is not None else Decimal("0"))
+    )
+
+    price: Decimal | None = None
+    raw_px = row.get("price") if row.get("price") is not None else row.get("prc")
+    if raw_px is not None:
+        px_dec = to_decimal(raw_px, "0")
+        if px_dec > Decimal("0"):
+            price = px_dec
+    if price is None and fallback_price is not None and fallback_price > Decimal("0"):
+        price = fallback_price
+
+    avg_fill_px: Decimal | None = None
+    raw_avg = (
+        row.get("averageTradedPrice")
+        if row.get("averageTradedPrice") is not None
+        else row.get("avgprc")
+    )
+    if raw_avg is not None:
+        avg_dec = to_decimal(raw_avg, "0")
+        if avg_dec > Decimal("0"):
+            avg_fill_px = avg_dec
+    if (
+        avg_fill_px is None
+        and fallback_avg_fill_price is not None
+        and fallback_avg_fill_price > Decimal("0")
+    ):
+        avg_fill_px = fallback_avg_fill_price
+
+    raw_status = (
+        row.get("orderStatus")
+        if row.get("orderStatus") is not None
+        else (
+            row.get("status")
+            if str(row.get("status") or "").strip().upper() not in {"", "OK", "SUCCESS"}
+            else None
+        )
+    )
+    status = (
+        force_status
+        if force_status is not None
+        else map_aliceblue_lifecycle_status(
+            raw_status,
+            filled_qty=filled_qty,
+            orig_qty=orig_qty,
+            is_place_ack=is_place_ack,
+        )
+    )
+
+    ts_raw = (
+        row.get("exchangeUpdateTime")
+        or row.get("brokerUpdateTime")
+        or row.get("orderTime")
+        or row.get("requestTime")
+        or row.get("exch_tm")
+    )
+    updated_at = parse_aliceblue_timestamp_utc(ts_raw) if ts_raw else datetime.now(UTC)
+
+    extensions: dict[str, Any] = {"exchange": "ALICEBLUE"}
+    if exch:
+        extensions["aliceblue_exchange"] = exch
+    if row.get("tradingSymbol") or row.get("tsym"):
+        extensions["trading_symbol"] = str(row.get("tradingSymbol") or row.get("tsym")).strip()
+    if row.get("product") or row.get("prd") or row.get("pcode"):
+        extensions["product"] = str(
+            row.get("product") or row.get("prd") or row.get("pcode")
+        ).strip().upper()
+    if row.get("orderComplexity"):
+        extensions["order_complexity"] = str(row["orderComplexity"]).strip().upper()
+    if row.get("validity") or row.get("ret"):
+        extensions["validity"] = str(row.get("validity") or row.get("ret")).strip().upper()
+    if tag_val:
+        extensions["order_tag"] = tag_val
+    if row.get("rejectionReason") or row.get("rejreason"):
+        rej = str(row.get("rejectionReason") or row.get("rejreason")).strip()
+        if rej:
+            extensions["rejection_reason"] = rej
+    if row.get("exchangeOrderId") or row.get("exchordid"):
+        ex_oid = str(row.get("exchangeOrderId") or row.get("exchordid")).strip()
+        if ex_oid:
+            extensions["exchange_order_id"] = ex_oid
+
+    return OrderSnapshot(
+        route=route,
+        account_id=account_id,
+        symbol=canon_sym,
+        order_id=oid,
+        client_order_id=eff_coid,
+        side=side,
+        order_type=o_type,
+        status=status,
+        quantity=orig_qty,
+        filled_quantity=filled_qty,
+        quantity_unit=fallback_quantity_unit,
+        price=price,
+        avg_fill_price=avg_fill_px,
+        position_effect=position_effect,
+        strategy_id=strategy_id,
+        updated_at_utc=updated_at,
+        venue_extensions=extensions,
+    )
+
+
+class AliceBlueDirectWriteProvider:
+    """Single-attempt Aliceblue writer implementing L0 `DirectWriteProviderPort`."""
+
+    def __init__(
+        self,
+        feed: AliceBlueRequestDataStock | None = None,
+        *,
+        route: str = "ALICEBLUE___STK",
+        max_tracked_orders: int = ALICEBLUE_MAX_TRACKED_ORDERS,
+        spec_resolver: Callable[[str], InstrumentSpec | None] | None = None,
+    ) -> None:
+        self.route = str(route or "ALICEBLUE___STK").strip().upper()
+        self._feed = (
+            feed
+            if feed is not None
+            else AliceBlueRequestDataStock(exchange_name=self.route, environment="paper")
+        )
+        self.execution_ids_trading_day_scoped: bool = False
+        self._codec = AliceBlueSymbolCodec("STK")
+        self._spec_resolver = spec_resolver
+        self._lock = threading.RLock()
+        self._generation = 1
+        self._seq = 0
+        self._max_tracked_orders = max(16, int(max_tracked_orders))
+        self._order_id_by_coid: OrderedDict[str, str] = OrderedDict()
+        self._order_id_by_acct_coid: OrderedDict[tuple[str, str], str] = OrderedDict()
+        self._order_id_by_tag: OrderedDict[tuple[str, str], str] = OrderedDict()
+        self._coid_by_order_id: OrderedDict[str, str] = OrderedDict()
+        self._strategy_by_order_id: OrderedDict[str, str | None] = OrderedDict()
+        self._last_order_by_id: OrderedDict[str, OrderSnapshot] = OrderedDict()
+
+    @property
+    def feed(self) -> AliceBlueRequestDataStock:
+        return self._feed
+
+    def current_session_generation(self) -> int:
+        with self._lock:
+            return self._generation
+
+    def bump_session_generation(self) -> int:
+        with self._lock:
+            self._generation += 1
+            return self._generation
+
+    def reserve_native_identity(
+        self,
+        *,
+        account_id: str,
+        client_order_id: str | None = None,
+    ) -> NativeOrderIdentity:
+        with self._lock:
+            self._seq += 1
+            coid = client_order_id or f"AB{self._seq:08d}"
+            return NativeOrderIdentity(
+                route=self.route,
+                account_id=account_id,
+                client_order_id=coid,
+                execution_ids_trading_day_scoped=False,
+            )
+
+    def lookup_venue_order_id(
+        self,
+        client_order_id: str,
+        *,
+        account_id: str | None = None,
+    ) -> str | None:
+        with self._lock:
+            if account_id is not None:
+                found = self._order_id_by_acct_coid.get((account_id, client_order_id))
+                if found is not None:
+                    return found
+                tag = derive_aliceblue_order_tag(client_order_id)
+                if tag:
+                    return self._order_id_by_tag.get((account_id, tag))
+                return None
+            return self._order_id_by_coid.get(client_order_id)
+
+    def lookup_client_order_id(
+        self,
+        venue_order_id: str,
+        *,
+        tag: str | None = None,
+        account_id: str | None = None,
+    ) -> str | None:
+        with self._lock:
+            coid = self._coid_by_order_id.get(str(venue_order_id))
+            if coid is not None:
+                return coid
+            if tag and account_id:
+                oid = self._order_id_by_tag.get((account_id, tag))
+                if oid is not None:
+                    return self._coid_by_order_id.get(oid)
+            return tag if (tag and tag != "--") else None
+
+    def lookup_strategy_id(self, venue_order_id: str) -> str | None:
+        with self._lock:
+            return self._strategy_by_order_id.get(str(venue_order_id))
+
+    def lookup_tracked_order(
+        self,
+        *,
+        order_id: str | None = None,
+        client_order_id: str | None = None,
+        account_id: str | None = None,
+    ) -> OrderSnapshot | None:
+        oid_clean = _clean_id(order_id)
+        with self._lock:
+            found: OrderSnapshot | None = None
+            if oid_clean is not None and oid_clean in self._last_order_by_id:
+                found = self._last_order_by_id[oid_clean]
+            elif client_order_id:
+                oid = self.lookup_venue_order_id(client_order_id, account_id=account_id)
+                if oid is not None:
+                    found = self._last_order_by_id.get(oid)
+            if found is not None and account_id is not None and found.account_id != account_id:
+                return None
+            return found
+
+    def _record_tracked_order(
+        self,
+        *,
+        oid_str: str,
+        coid_str: str,
+        tag_str: str,
+        snap: OrderSnapshot,
+        strategy_id: str | None,
+    ) -> None:
+        acct_key = (snap.account_id, coid_str)
+        with self._lock:
+            self._order_id_by_coid[coid_str] = oid_str
+            self._order_id_by_coid.move_to_end(coid_str)
+            self._order_id_by_acct_coid[acct_key] = oid_str
+            self._order_id_by_acct_coid.move_to_end(acct_key)
+            if tag_str:
+                tag_key = (snap.account_id, tag_str)
+                self._order_id_by_tag[tag_key] = oid_str
+                self._order_id_by_tag.move_to_end(tag_key)
+            self._coid_by_order_id[oid_str] = coid_str
+            self._coid_by_order_id.move_to_end(oid_str)
+            self._last_order_by_id[oid_str] = snap
+            self._last_order_by_id.move_to_end(oid_str)
+            if strategy_id is not None:
+                self._strategy_by_order_id[oid_str] = strategy_id
+                self._strategy_by_order_id.move_to_end(oid_str)
+
+            while len(self._coid_by_order_id) > self._max_tracked_orders:
+                evict_oid = next(
+                    (
+                        cand
+                        for cand in self._coid_by_order_id
+                        if (s := self._last_order_by_id.get(cand)) is None
+                        or s.status not in _ACTIVE_STATUSES
+                    ),
+                    None,
+                )
+                if evict_oid is not None:
+                    evicted_oid = evict_oid
+                    evicted_coid = self._coid_by_order_id.pop(evicted_oid)
+                else:
+                    evicted_oid, evicted_coid = self._coid_by_order_id.popitem(last=False)
+                evicted_snap = self._last_order_by_id.pop(evicted_oid, None)
+                self._strategy_by_order_id.pop(evicted_oid, None)
+                if self._order_id_by_coid.get(evicted_coid) == evicted_oid:
+                    self._order_id_by_coid.pop(evicted_coid, None)
+                if evicted_snap is not None:
+                    ev_acct = (evicted_snap.account_id, evicted_coid)
+                    if self._order_id_by_acct_coid.get(ev_acct) == evicted_oid:
+                        self._order_id_by_acct_coid.pop(ev_acct, None)
+
+    def _redact(self, msg: object) -> str:
+        return redact_aliceblue_sensitive_data(str(msg), self._feed.credential_binding)
+
+    def _reject(
+        self,
+        grant: WriteAdmissionGrant,
+        native_id: NativeOrderIdentity,
+        code: str,
+        message: object,
+    ) -> WriteOutcome:
+        return WriteOutcome(
+            status=WriteStatus.DEFINITE_REJECT,
+            intent_id=grant.intent_id,
+            route=self.route,
+            native_identity=native_id,
+            error_code=code,
+            error_message=self._redact(message),
+        )
+
+    def _unknown(
+        self,
+        grant: WriteAdmissionGrant,
+        native_id: NativeOrderIdentity,
+        code: str,
+        message: object,
+    ) -> WriteOutcome:
+        return WriteOutcome(
+            status=WriteStatus.EXECUTION_UNKNOWN,
+            intent_id=grant.intent_id,
+            route=self.route,
+            native_identity=native_id,
+            error_code=code,
+            error_message=self._redact(message),
+            execution_unknown=True,
+        )
+
+    def _classify_exception(
+        self,
+        exc: Exception,
+        *,
+        grant: WriteAdmissionGrant,
+        native_id: NativeOrderIdentity,
+    ) -> WriteOutcome:
+        if isinstance(exc, WriteAdmissionDeniedError):
+            raise exc
+        if isinstance(exc, AmbiguousWriteError):
+            return self._unknown(grant, native_id, "EXECUTION_UNKNOWN", exc)
+        if isinstance(exc, UnifiedRateLimitError):
+            return self._reject(grant, native_id, "ALICEBLUE_10_OPS_RATE_LIMIT", exc)
+        if isinstance(exc, RequestFailedError):
+            extracted = extract_aliceblue_error_from_exception(
+                exc, binding=self._feed.credential_binding
+            )
+            if extracted is not None:
+                if extracted.execution_unknown:
+                    return self._unknown(grant, native_id, extracted.code, extracted.message)
+                return self._reject(grant, native_id, extracted.code, extracted.message)
+            sc = getattr(exc, "status_code", None)
+            if sc is not None and (int(sc) >= 500 or int(sc) == 408):
+                return self._unknown(grant, native_id, f"HTTP_{sc}", exc)
+            return self._reject(
+                grant,
+                native_id,
+                f"HTTP_{sc}" if sc else "WRITE_NOT_SENT",
+                exc,
+            )
+        return self._unknown(grant, native_id, type(exc).__name__, exc)
+
+    def _classify_payload(
+        self,
+        resp: Any,
+        *,
+        grant: WriteAdmissionGrant,
+        native_id: NativeOrderIdentity,
+    ) -> tuple[Mapping[str, Any] | None, WriteOutcome | None]:
+        payload = resp.get_input_data() if hasattr(resp, "get_input_data") else resp
+        if not isinstance(payload, Mapping):
+            return None, self._unknown(
+                grant,
+                native_id,
+                "MALFORMED_WRITE_RESPONSE",
+                "Non-mapping JSON payload returned by Aliceblue write endpoint",
+            )
+        if not is_aliceblue_payload_success(payload):
+            classified = classify_aliceblue_error(payload, binding=self._feed.credential_binding)
+            if classified is not None and classified.definite_reject:
+                return None, self._reject(grant, native_id, classified.code, classified.message)
+            return None, self._unknown(
+                grant,
+                native_id,
+                classified.code if classified else "EXECUTION_UNKNOWN",
+                classified.message if classified else "Unconfirmed Aliceblue write response",
+            )
+        return payload, None
+
+    def _precheck(
+        self,
+        grant: WriteAdmissionGrant,
+        operation: str,
+        request: object,
+    ) -> None:
+        if grant.route != self.route:
+            raise WriteAdmissionDeniedError(
+                f"[{self.route}] WriteAdmissionGrant route mismatch: {grant.route!r}"
+            )
+        if not self._feed.is_connected():
+            raise WriteAdmissionDeniedError(
+                f"[{self.route}] Aliceblue feed is disconnected; cannot execute {operation!r}"
+            )
+        if not self._feed.has_credentials():
+            raise WriteAdmissionDeniedError(
+                f"[{self.route}] Missing or expired Aliceblue user_session (EC087) for {operation!r}"
+            )
+        if operation in {"cancel_all", "cancel_all_orders"}:
+            raise CapabilityNotSupportedError(
+                "[ALICEBLUE___STK] Official Aliceblue Orders API has no bulk cancel_all endpoint"
+            )
+        if operation == "place_order":
+            if not isinstance(request, OrderRequest):
+                raise ContractError(f"[{self.route}] place_order requires OrderRequest")
+            if request.time_in_force == TimeInForce.FOK:
+                raise CapabilityNotSupportedError(
+                    "[ALICEBLUE___STK] Official Aliceblue validity supports 'DAY' and 'IOC' only (EC932)"
+                )
+            return
+        if operation == "cancel_order":
+            if not isinstance(request, CancelOrderRequest):
+                raise ContractError(f"[{self.route}] cancel_order requires CancelOrderRequest")
+            return
+        if operation == "amend_order":
+            if not isinstance(request, AmendOrderRequest):
+                raise ContractError(f"[{self.route}] amend_order requires AmendOrderRequest")
+            return
+        if operation.startswith("raw:"):
+            raw_method = operation[4:].strip()
+            if raw_method not in _ALLOWED_RAW_WRITES:
+                raise CapabilityNotSupportedError(
+                    f"[{self.route}] Unsupported Aliceblue raw write method {raw_method!r}"
+                )
+            return
+        raise CapabilityNotSupportedError(
+            f"[{self.route}] Unsupported Aliceblue write operation {operation!r}"
+        )
+
+    def send_single_write(
+        self,
+        grant: WriteAdmissionGrant,
+        operation: str,
+        request: object,
+    ) -> WriteOutcome:
+        self._precheck(grant, operation, request)
+        native_id = grant.consume(expected_generation=self.current_session_generation())
+
+        if len(native_id.client_order_id) > ALICEBLUE_MAX_CLIENT_ORDER_ID_LEN:
+            return self._reject(
+                grant,
+                native_id,
+                "CLIENT_ORDER_ID_TOO_LONG",
+                f"client_order_id exceeds {ALICEBLUE_MAX_CLIENT_ORDER_ID_LEN} characters",
+            )
+
+        if operation == "place_order" and isinstance(request, OrderRequest):
+            return self._send_place_order(grant, native_id, request)
+        if operation == "cancel_order" and isinstance(request, CancelOrderRequest):
+            return self._send_cancel_order(grant, native_id, request)
+        if operation == "amend_order" and isinstance(request, AmendOrderRequest):
+            return self._send_amend_order(grant, native_id, request)
+        if operation.startswith("raw:"):
+            return self._send_raw_write(grant, native_id, operation[4:].strip(), request)
+
+        raise CapabilityNotSupportedError(
+            f"[{self.route}] Unsupported Aliceblue write operation {operation!r}"
+        )
+
+    @staticmethod
+    def _validate_price_against_spec(
+        price: Decimal | None,
+        stop_price: Decimal | None,
+        spec: InstrumentSpec | None,
+    ) -> tuple[str, str] | None:
+        if spec is None or spec.tick_size <= Decimal("0"):
+            return None
+        if price is not None and (price % spec.tick_size) != Decimal("0"):
+            return (
+                "EC957",
+                f"Order price {price} is not a multiple of tick size {spec.tick_size}",
+            )
+        if stop_price is not None and (stop_price % spec.tick_size) != Decimal("0"):
+            return (
+                "EC959",
+                f"Trigger price {stop_price} is not a multiple of tick size {spec.tick_size}",
+            )
+        return None
+
+    def _send_place_order(
+        self,
+        grant: WriteAdmissionGrant,
+        native_id: NativeOrderIdentity,
+        request: OrderRequest,
+    ) -> WriteOutcome:
+        ext = request.venue_extensions
+        if request.post_only or request.order_type == OrderType.POST_ONLY:
+            return self._reject(
+                grant,
+                native_id,
+                "UNSUPPORTED_ORDER_TYPE",
+                "[ALICEBLUE___STK] Aliceblue Open API does not support post_only orders",
+            )
+
+        # SEBI Retail Algo Framework (effective 1st April 2026)
+        allow_legacy_mkt = bool(ext.get("allow_legacy_market_order", False))
+        if request.order_type == OrderType.MARKET and not allow_legacy_mkt:
+            return self._reject(
+                grant,
+                native_id,
+                "SEBI_MARKET_ORDER_PROHIBITED",
+                "Unprotected API market orders are prohibited from 1st April 2026 under SEBI "
+                "Retail Algo Framework; specify a LIMIT/SL price or set "
+                "venue_extensions['allow_legacy_market_order']=True",
+            )
+
+        try:
+            validate_aliceblue_quantity_unit(self.route, request)
+            canon_sym = self._codec.to_canonical_symbol(request.symbol)
+        except (UnsupportedQuantityConversionError, ContractError) as exc:
+            return self._reject(grant, native_id, "EC980", exc)
+
+        spec = self._spec_resolver(canon_sym) if self._spec_resolver is not None else None
+        try:
+            qty_units, units_dec = resolve_order_quantity(request, spec)
+            coid = request.client_order_id or native_id.client_order_id
+            explicit_tag = (
+                str(ext.get("order_tag") or ext.get("tag")).strip()
+                if (ext.get("order_tag") is not None or ext.get("tag") is not None)
+                else None
+            )
+            tag_str = derive_aliceblue_order_tag(coid, explicit_tag=explicit_tag)
+        except ContractError as exc:
+            err_code = "EC954" if "EC954" in str(exc) else ("EC948" if "EC948" in str(exc) else "EC984")
+            return self._reject(grant, native_id, err_code, exc)
+
+        px_err = self._validate_price_against_spec(request.price, request.stop_price, spec)
+        if px_err is not None:
+            return self._reject(grant, native_id, px_err[0], px_err[1])
+
+        if request.order_type == OrderType.STOP_LIMIT:
+            ab_otype = "SL"
+            trig_px = request.stop_price or to_decimal(ext.get("sl_trigger_price"), "0")
+            if trig_px <= Decimal("0"):
+                return self._reject(
+                    grant,
+                    native_id,
+                    "EC951",
+                    "'slTriggerPrice' is required and must be > 0 for SL order",
+                )
+        elif request.order_type == OrderType.STOP_MARKET:
+            ab_otype = "SLM"
+            trig_px = request.stop_price or to_decimal(ext.get("sl_trigger_price"), "0")
+            if trig_px <= Decimal("0"):
+                return self._reject(
+                    grant,
+                    native_id,
+                    "EC951",
+                    "'slTriggerPrice' is required and must be > 0 for SLM order",
+                )
+        elif request.order_type == OrderType.MARKET:
+            ab_otype = "MARKET"
+            trig_px = Decimal("0")
+        else:
+            ab_otype = "LIMIT"
+            trig_px = Decimal("0")
+
+        validity = "IOC" if request.time_in_force == TimeInForce.IOC else "DAY"
+        product = str(ext.get("product") or "LONGTERM").strip().upper()
+        complexity = str(ext.get("order_complexity") or "REGULAR").strip().upper()
+
+        with self._feed.track_wire_entry() as wire_state:
+            try:
+                resp = self._feed.place_order(
+                    symbol=canon_sym,
+                    side=request.side.value,
+                    quantity=qty_units,
+                    order_type=ab_otype,
+                    price=request.price if request.price is not None else Decimal("0"),
+                    sl_trigger_price=trig_px,
+                    sl_leg_price=to_decimal(ext.get("sl_leg_price"), "0"),
+                    target_leg_price=to_decimal(ext.get("target_leg_price"), "0"),
+                    trailing_sl_amount=str(ext.get("trailing_sl_amount", "")),
+                    product=product,
+                    order_complexity=complexity,
+                    validity=validity,
+                    disclosed_quantity=int(ext.get("disclosed_quantity", 0)),
+                    market_protection_percent=str(ext.get("market_protection_percent", "")),
+                    device_id=ext.get("device_id"),
+                    algo_id=str(ext.get("algo_id", "")),
+                    order_tag=tag_str,
+                    client_order_id=coid,
+                )
+            except (WriteAdmissionDeniedError, CapabilityNotSupportedError):
+                raise
+            except AmbiguousWriteError as amb_exc:
+                return self._classify_exception(amb_exc, grant=grant, native_id=native_id)
+            except (TypeError, ValueError, ContractError) as val_exc:
+                if wire_state.entered:
+                    return self._classify_exception(val_exc, grant=grant, native_id=native_id)
+                return self._reject(grant, native_id, "EC912", val_exc)
+            except Exception as exc:
+                return self._classify_exception(exc, grant=grant, native_id=native_id)
+
+        payload, err_out = self._classify_payload(resp, grant=grant, native_id=native_id)
+        if err_out is not None or payload is None:
+            return (
+                err_out
+                if err_out is not None
+                else self._unknown(grant, native_id, "MALFORMED_WRITE_RESPONSE", "Empty payload")
+            )
+
+        row = extract_aliceblue_order_row(payload)
+        boid = _clean_id(row.get("brokerOrderId"))
+        if boid is None:
+            return self._unknown(
+                grant,
+                native_id,
+                "MISSING_BROKER_ORDER_ID",
+                "Aliceblue placeorder response omitted brokerOrderId",
+            )
+
+        # CRITICAL: Order status at placeorder time is SUBMITTED, never fake FILLED!
+        snap = project_aliceblue_order_snapshot(
+            payload,
+            route=self.route,
+            account_id=native_id.account_id,
+            codec=self._codec,
+            symbol_fallback=canon_sym,
+            fallback_order_id=boid,
+            client_order_id=coid,
+            strategy_id=request.strategy_id,
+            fallback_side=request.side,
+            fallback_order_type=request.order_type,
+            fallback_qty=units_dec if request.quantity_unit != "lots" else request.quantity,
+            fallback_quantity_unit=request.quantity_unit,
+            fallback_price=request.price,
+            fallback_filled_qty=Decimal("0"),
+            position_effect=request.position_effect,
+            force_status=OrderLifecycleStatus.SUBMITTED,
+            is_place_ack=True,
+        )
+        self._record_tracked_order(
+            oid_str=boid,
+            coid_str=coid,
+            tag_str=tag_str,
+            snap=snap,
+            strategy_id=request.strategy_id,
+        )
+        return WriteOutcome(
+            status=WriteStatus.SENT,
+            intent_id=grant.intent_id,
+            route=self.route,
+            native_identity=native_id,
+            order=snap,
+        )
+
+    def _send_amend_order(
+        self,
+        grant: WriteAdmissionGrant,
+        native_id: NativeOrderIdentity,
+        request: AmendOrderRequest,
+    ) -> WriteOutcome:
+        target_oid = _clean_id(request.order_id) or (
+            self.lookup_venue_order_id(request.client_order_id, account_id=native_id.account_id)
+            if request.client_order_id
+            else None
+        )
+        if target_oid is None:
+            return self._reject(
+                grant,
+                native_id,
+                "EC945",
+                "Aliceblue orders/modify requires brokerOrderId (or tracked client_order_id)",
+            )
+
+        try:
+            canon_sym = self._codec.to_canonical_symbol(request.symbol)
+        except ContractError as exc:
+            return self._reject(grant, native_id, "EC980", exc)
+
+        prior = self.lookup_tracked_order(
+            order_id=target_oid,
+            client_order_id=request.client_order_id,
+            account_id=native_id.account_id,
+        )
+        ext = request.venue_extensions
+
+        remote_row: Mapping[str, Any] = {}
+        if prior is None and (request.new_price is None or request.new_quantity is None):
+            try:
+                hist_resp = self._feed.get_order_history(target_oid, symbol=canon_sym)
+                hist_raw = hist_resp.get_input_data()
+                if is_aliceblue_payload_success(hist_raw):
+                    remote_row = extract_aliceblue_order_row(hist_raw, target_order_id=target_oid)
+            except Exception:
+                remote_row = {}
+
+        eff_price = (
+            request.new_price
+            if request.new_price is not None
+            else (
+                prior.price
+                if (prior is not None and prior.price is not None)
+                else to_decimal(remote_row.get("price"), "0")
+            )
+        )
+        eff_qty = (
+            request.new_quantity
+            if request.new_quantity is not None
+            else (
+                prior.quantity
+                if prior is not None
+                else to_decimal(remote_row.get("quantity"), "0")
+            )
+        )
+        if eff_qty <= Decimal("0") or eff_qty != eff_qty.to_integral_value():
+            return self._reject(
+                grant,
+                native_id,
+                "EC904",
+                f"Amended quantity must be a positive integer, got {eff_qty}",
+            )
+
+        spec = self._spec_resolver(canon_sym) if self._spec_resolver is not None else None
+        lot_size = (
+            spec.lot_size if (spec is not None and spec.lot_size > Decimal("0")) else Decimal("1")
+        )
+        q_unit: QuantityUnit = (
+            request.quantity_unit
+            if request.quantity_unit is not None
+            else (prior.quantity_unit if prior is not None else "shares")
+        )
+        if q_unit == "lots":
+            units_qty = int(eff_qty * lot_size)
+        else:
+            if (eff_qty % lot_size) != Decimal("0"):
+                return self._reject(
+                    grant,
+                    native_id,
+                    "EC954",
+                    f"Amended quantity {eff_qty} is not a multiple of lot size {lot_size}",
+                )
+            units_qty = int(eff_qty)
+
+        px_err = self._validate_price_against_spec(eff_price, None, spec)
+        if px_err is not None:
+            return self._reject(grant, native_id, px_err[0], px_err[1])
+
+        otype = str(
+            ext.get("order_type")
+            or remote_row.get("orderType")
+            or (prior.order_type.value if prior is not None else "LIMIT")
+        ).strip().upper()
+        if otype == "STOP_LIMIT":
+            otype = "SL"
+        elif otype == "STOP_MARKET":
+            otype = "SLM"
+        elif otype not in {"LIMIT", "MARKET", "SL", "SLM"}:
+            otype = "LIMIT"
+
+        validity = str(
+            ext.get("validity")
+            or remote_row.get("validity")
+            or (prior.venue_extensions.get("validity") if prior is not None else "")
+            or "DAY"
+        ).strip().upper()
+        if validity not in {"DAY", "IOC"}:
+            validity = "DAY"
+
+        with self._feed.track_wire_entry() as wire_state:
+            try:
+                resp = self._feed.modify_order(
+                    broker_order_id=target_oid,
+                    quantity=units_qty,
+                    order_type=otype,
+                    price=eff_price,
+                    validity=validity,
+                    sl_trigger_price=to_decimal(ext.get("sl_trigger_price"), "0"),
+                    sl_leg_price=to_decimal(ext.get("sl_leg_price"), "0"),
+                    target_leg_price=to_decimal(ext.get("target_leg_price"), "0"),
+                    trailing_sl_amount=to_decimal(ext.get("trailing_sl_amount"), "0"),
+                    disclosed_quantity=int(ext.get("disclosed_quantity", 0)),
+                    market_protection_percent=str(ext.get("market_protection_percent", "")),
+                    device_id=ext.get("device_id"),
+                    symbol=canon_sym,
+                )
+            except (WriteAdmissionDeniedError, CapabilityNotSupportedError):
+                raise
+            except AmbiguousWriteError as amb_exc:
+                return self._classify_exception(amb_exc, grant=grant, native_id=native_id)
+            except (TypeError, ValueError, ContractError) as val_exc:
+                if wire_state.entered:
+                    return self._classify_exception(val_exc, grant=grant, native_id=native_id)
+                return self._reject(grant, native_id, "EC992", val_exc)
+            except Exception as exc:
+                return self._classify_exception(exc, grant=grant, native_id=native_id)
+
+        payload, err_out = self._classify_payload(resp, grant=grant, native_id=native_id)
+        if err_out is not None or payload is None:
+            return (
+                err_out
+                if err_out is not None
+                else self._unknown(grant, native_id, "MALFORMED_WRITE_RESPONSE", "Empty payload")
+            )
+
+        coid_out = (
+            request.client_order_id
+            or (prior.client_order_id if prior is not None else None)
+            or self.lookup_client_order_id(target_oid)
+        )
+        strat_out = (
+            request.strategy_id
+            or (prior.strategy_id if prior is not None else None)
+            or self.lookup_strategy_id(target_oid)
+        )
+        snap = project_aliceblue_order_snapshot(
+            payload,
+            route=self.route,
+            account_id=native_id.account_id,
+            codec=self._codec,
+            symbol_fallback=canon_sym,
+            fallback_order_id=target_oid,
+            client_order_id=coid_out,
+            strategy_id=strat_out,
+            fallback_side=prior.side if prior is not None else OrderSide.BUY,
+            fallback_order_type=prior.order_type if prior is not None else OrderType.LIMIT,
+            fallback_qty=eff_qty,
+            fallback_quantity_unit=q_unit,
+            fallback_price=eff_price,
+            fallback_filled_qty=prior.filled_quantity if prior is not None else Decimal("0"),
+            fallback_avg_fill_price=prior.avg_fill_price if prior is not None else None,
+            position_effect=prior.position_effect if prior is not None else PositionEffect.AUTO,
+            force_status=prior.status if prior is not None else OrderLifecycleStatus.OPEN,
+        )
+        self._record_tracked_order(
+            oid_str=target_oid,
+            coid_str=coid_out or native_id.client_order_id,
+            tag_str=str(snap.venue_extensions.get("order_tag") or ""),
+            snap=snap,
+            strategy_id=strat_out,
+        )
+        return WriteOutcome(
+            status=WriteStatus.SENT,
+            intent_id=grant.intent_id,
+            route=self.route,
+            native_identity=native_id,
+            order=snap,
+        )
+
+    def _send_cancel_order(
+        self,
+        grant: WriteAdmissionGrant,
+        native_id: NativeOrderIdentity,
+        request: CancelOrderRequest,
+    ) -> WriteOutcome:
+        target_oid = _clean_id(request.order_id) or (
+            self.lookup_venue_order_id(request.client_order_id, account_id=native_id.account_id)
+            if request.client_order_id
+            else None
+        )
+        if target_oid is None:
+            return self._reject(
+                grant,
+                native_id,
+                "EC945",
+                "Aliceblue orders/cancel requires brokerOrderId (or tracked client_order_id)",
+            )
+
+        prior = self.lookup_tracked_order(
+            order_id=target_oid,
+            client_order_id=request.client_order_id,
+            account_id=native_id.account_id,
+        )
+        if prior is not None and request.symbol and request.symbol.strip():
+            try:
+                cancel_canon = self._codec.to_canonical_symbol(request.symbol)
+            except ContractError as exc:
+                return self._reject(grant, native_id, "EC980", exc)
+            if cancel_canon != prior.symbol:
+                return self._reject(
+                    grant,
+                    native_id,
+                    "ORDER_SYMBOL_MISMATCH",
+                    f"Cancel symbol {cancel_canon!r} != tracked order symbol {prior.symbol!r}",
+                )
+
+        with self._feed.track_wire_entry() as wire_state:
+            try:
+                resp = self._feed.cancel_order(request.symbol, target_oid)
+            except (WriteAdmissionDeniedError, CapabilityNotSupportedError):
+                raise
+            except AmbiguousWriteError as amb_exc:
+                return self._classify_exception(amb_exc, grant=grant, native_id=native_id)
+            except (TypeError, ValueError, ContractError) as val_exc:
+                if wire_state.entered:
+                    return self._classify_exception(val_exc, grant=grant, native_id=native_id)
+                return self._reject(grant, native_id, "EC997", val_exc)
+            except Exception as exc:
+                return self._classify_exception(exc, grant=grant, native_id=native_id)
+
+        payload, err_out = self._classify_payload(resp, grant=grant, native_id=native_id)
+        if err_out is not None or payload is None:
+            return (
+                err_out
+                if err_out is not None
+                else self._unknown(grant, native_id, "MALFORMED_WRITE_RESPONSE", "Empty payload")
+            )
+
+        coid_out = (
+            request.client_order_id
+            or (prior.client_order_id if prior is not None else None)
+            or self.lookup_client_order_id(target_oid)
+        )
+        strat_out = (
+            request.strategy_id
+            or (prior.strategy_id if prior is not None else None)
+            or self.lookup_strategy_id(target_oid)
+        )
+        sym_fb = prior.symbol if prior is not None else (request.symbol or "NSE:22")
+        snap = project_aliceblue_order_snapshot(
+            payload,
+            route=self.route,
+            account_id=native_id.account_id,
+            codec=self._codec,
+            symbol_fallback=sym_fb,
+            fallback_order_id=target_oid,
+            client_order_id=coid_out,
+            strategy_id=strat_out,
+            fallback_side=prior.side if prior is not None else OrderSide.BUY,
+            fallback_order_type=prior.order_type if prior is not None else OrderType.LIMIT,
+            fallback_qty=prior.quantity if prior is not None else Decimal("0"),
+            fallback_quantity_unit=prior.quantity_unit if prior is not None else "shares",
+            fallback_price=prior.price if prior is not None else None,
+            fallback_filled_qty=prior.filled_quantity if prior is not None else Decimal("0"),
+            fallback_avg_fill_price=prior.avg_fill_price if prior is not None else None,
+            position_effect=prior.position_effect if prior is not None else PositionEffect.AUTO,
+            force_status=OrderLifecycleStatus.CANCELED,
+        )
+        self._record_tracked_order(
+            oid_str=target_oid,
+            coid_str=coid_out or native_id.client_order_id,
+            tag_str=str(snap.venue_extensions.get("order_tag") or ""),
+            snap=snap,
+            strategy_id=strat_out,
+        )
+        return WriteOutcome(
+            status=WriteStatus.SENT,
+            intent_id=grant.intent_id,
+            route=self.route,
+            native_identity=native_id,
+            order=snap,
+        )
+
+    def _send_raw_write(
+        self,
+        grant: WriteAdmissionGrant,
+        native_id: NativeOrderIdentity,
+        raw_method: str,
+        request: object,
+    ) -> WriteOutcome:
+        target_fn = getattr(self._feed, raw_method, None)
+        if not callable(target_fn):
+            raise CapabilityNotSupportedError(
+                f"[{self.route}] Raw write method {raw_method!r} is not available"
+            )
+        call_args: tuple[Any, ...] = ()
+        call_kwargs: dict[str, Any] = {}
+        if isinstance(request, tuple) and len(request) == 3:
+            _name, raw_args, raw_kwargs = request
+            if not isinstance(raw_args, tuple | list) or not isinstance(raw_kwargs, Mapping):
+                return self._reject(
+                    grant, native_id, "INVALID_RAW_WRITE_REQUEST", "Malformed 3-tuple envelope"
+                )
+            call_args = tuple(raw_args)
+            call_kwargs = {str(k): v for k, v in raw_kwargs.items()}
+        elif isinstance(request, tuple) and len(request) == 2:
+            raw_args, raw_kwargs = request
+            if not isinstance(raw_args, tuple | list) or not isinstance(raw_kwargs, Mapping):
+                return self._reject(
+                    grant, native_id, "INVALID_RAW_WRITE_REQUEST", "Malformed 2-tuple envelope"
+                )
+            call_args = tuple(raw_args)
+            call_kwargs = {str(k): v for k, v in raw_kwargs.items()}
+        elif isinstance(request, Mapping):
+            call_kwargs = {str(k): v for k, v in request.items()}
+        elif request is not None:
+            return self._reject(
+                grant, native_id, "INVALID_RAW_WRITE_REQUEST", "Unsupported raw request type"
+            )
+
+        try:
+            inspect.signature(target_fn).bind(*call_args, **call_kwargs)
+        except TypeError as sig_exc:
+            return self._reject(grant, native_id, "INVALID_RAW_WRITE_REQUEST", sig_exc)
+
+        with self._feed.track_wire_entry() as wire_state:
+            try:
+                resp = target_fn(*call_args, **call_kwargs)
+            except (WriteAdmissionDeniedError, CapabilityNotSupportedError):
+                raise
+            except AmbiguousWriteError as amb_exc:
+                return self._classify_exception(amb_exc, grant=grant, native_id=native_id)
+            except (json.JSONDecodeError, UnicodeError) as dec_exc:
+                if wire_state.entered:
+                    return self._unknown(grant, native_id, "MALFORMED_WRITE_RESPONSE", dec_exc)
+                return self._reject(grant, native_id, "INVALID_RAW_WRITE_REQUEST", dec_exc)
+            except (TypeError, ValueError, ContractError) as val_exc:
+                if wire_state.entered:
+                    return self._classify_exception(val_exc, grant=grant, native_id=native_id)
+                return self._reject(grant, native_id, "INVALID_RAW_WRITE_REQUEST", val_exc)
+            except Exception as exc:
+                return self._classify_exception(exc, grant=grant, native_id=native_id)
+
+        payload, err_out = self._classify_payload(resp, grant=grant, native_id=native_id)
+        if err_out is not None or payload is None:
+            return (
+                err_out
+                if err_out is not None
+                else self._unknown(grant, native_id, "MALFORMED_WRITE_RESPONSE", "Empty payload")
+            )
+
+        return WriteOutcome(
+            status=WriteStatus.SENT,
+            intent_id=grant.intent_id,
+            route=self.route,
+            native_identity=native_id,
+            order=None,
+        )
+
+
+def create_aliceblue_direct_write_provider(
+    feed: AliceBlueRequestDataStock | None = None,
+    *,
+    route: str = "ALICEBLUE___STK",
+    spec_resolver: Callable[[str], InstrumentSpec | None] | None = None,
+) -> AliceBlueDirectWriteProvider:
+    """Factory bound to `RouteDescriptor.direct_write_provider_ref`."""
+    return AliceBlueDirectWriteProvider(feed, route=route, spec_resolver=spec_resolver)
