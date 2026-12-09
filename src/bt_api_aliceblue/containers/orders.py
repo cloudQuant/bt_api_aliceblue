@@ -2,7 +2,7 @@
 
 Honors official Aliceblue `Place Order` response semantics:
 `POST /open-api/od/v1/orders/placeorder` returns ONLY `brokerOrderId` and `requestTime`
-(`{"status": "Ok", "message": "Success", "result": [{"brokerOrderId": "...", "requestTime": "..."}]}`)
+(`{"status": "Ok", "result": [{"brokerOrderId": "...", "requestTime": "..."}]}`)
 without `orderStatus`. New placement acknowledgements map to `OrderStatus.SUBMITTED`
 (NEVER fake `COMPLETED` / `FILLED`).
 """
@@ -82,10 +82,7 @@ def extract_aliceblue_order_row(
         want = target_order_id.strip()
         for row in rows:
             oid = str(
-                row.get("brokerOrderId")
-                or row.get("orderNo")
-                or row.get("norenordno")
-                or ""
+                row.get("brokerOrderId") or row.get("orderNo") or row.get("norenordno") or ""
             ).strip()
             if oid == want:
                 return row
@@ -127,12 +124,9 @@ class AliceBlueOrderData(OrderData):
         oid = str(
             row.get("brokerOrderId") or row.get("orderNo") or row.get("norenordno") or ""
         ).strip()
-        has_lifecycle_status = (
-            row.get("orderStatus") is not None
-            or (
-                row.get("status") is not None
-                and str(row.get("status")).strip().upper() not in {"", "OK", "SUCCESS", "NONE"}
-            )
+        has_lifecycle_status = row.get("orderStatus") is not None or (
+            row.get("status") is not None
+            and str(row.get("status")).strip().upper() not in {"", "OK", "SUCCESS", "NONE"}
         )
         is_place_ack = bool(oid and not has_lifecycle_status)
 
@@ -149,9 +143,11 @@ class AliceBlueOrderData(OrderData):
         tag_val = str(row.get("orderTag") or row.get("remarks") or "").strip()
         self.client_order_id = tag_val if (tag_val and tag_val != "--") else None
 
-        side_raw = str(
-            row.get("transactionType") or row.get("transType") or row.get("trantype") or ""
-        ).strip().upper()
+        side_raw = (
+            str(row.get("transactionType") or row.get("transType") or row.get("trantype") or "")
+            .strip()
+            .upper()
+        )
         if side_raw in {"BUY", "B"}:
             self.order_side = "BUY"
         elif side_raw in {"SELL", "S"}:
@@ -159,9 +155,11 @@ class AliceBlueOrderData(OrderData):
         else:
             self.order_side = None
 
-        otype_raw = str(
-            row.get("orderType") or row.get("priceType") or row.get("prctyp") or ""
-        ).strip().upper()
+        otype_raw = (
+            str(row.get("orderType") or row.get("priceType") or row.get("prctyp") or "")
+            .strip()
+            .upper()
+        )
         self.order_type = otype_raw or None
         self.origin_order_type = (
             str(row.get("product") or row.get("prd") or row.get("pcode") or "").strip().upper()
@@ -193,9 +191,7 @@ class AliceBlueOrderData(OrderData):
             else (row.get("gttValue") if row.get("gttValue") is not None else row.get("trgprc"))
         )
         raw_status = (
-            row.get("orderStatus")
-            if row.get("orderStatus") is not None
-            else row.get("status")
+            row.get("orderStatus") if row.get("orderStatus") is not None else row.get("status")
         )
         self.order_status = map_aliceblue_container_order_status(
             raw_status, is_place_ack=is_place_ack
@@ -209,3 +205,6 @@ class AliceBlueOrderData(OrderData):
         )
         self.has_been_init_data = True
         return self
+
+    def get_order_qty(self) -> float | None:
+        return self.get_order_size()

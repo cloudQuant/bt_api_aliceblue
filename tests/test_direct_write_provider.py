@@ -1,0 +1,281 @@
+"""L0 write-safety tests for `AliceBlueDirectWriteProvider`."""
+
+from __future__ import annotations
+
+from decimal import Decimal
+
+import httpx
+import pytest
+from bt_api_base.contracts.errors import WriteAdmissionDeniedError
+from bt_api_base.contracts.models import (
+    AmendOrderRequest,
+    CancelOrderRequest,
+    InstrumentId,
+    InstrumentSpec,
+    OrderLifecycleStatus,
+    OrderRequest,
+    OrderSide,
+    OrderType,
+)
+from bt_api_base.contracts.write_safety import (
+    WriteAdmissionGrant,
+    WriteStatus,
+)
+
+from bt_api_aliceblue.direct_write_provider import AliceBlueDirectWriteProvider
+from bt_api_aliceblue.feeds.stock import AliceBlueRequestDataStock
+from tests.conftest import (
+    DEMO_USER_ID,
+    DEMO_USER_SESSION,
+    SANDBOX_TEST_BASE_URL,
+    build_aliceblue_mock_transport,
+    load_golden,
+)
+
+
+def _issue_grant(
+    writer: AliceBlueDirectWriteProvider,
+    *,
+    account_id: str = DEMO_USER_ID,
+    intent_id: str = "intent-001",
+    client_order_id: str = "bt-coid-001",
+) -> WriteAdmissionGrant:
+    native_id = writer.reserve_native_identity(
+        account_id=account_id, client_order_id=client_order_id
+    )
+    return WriteAdmissionGrant(
+        intent_id=intent_id,
+        route=writer.route,
+        session_generation=writer.current_session_generation(),
+        native_identity=native_id,
+    )
+
+
+def test_place_order_projects_submitted_not_fake_filled_and_consumes_grant_once() -> None:
+    feed = AliceBlueRequestDataStock(
+        environment="sandbox",
+        custom_rest_url=SANDBOX_TEST_BASE_URL,
+        user_id=DEMO_USER_ID,
+        user_session=DEMO_USER_SESSION,
+        transport=build_aliceblue_mock_transport(),
+    )
+    writer = AliceBlueDirectWriteProvider(feed)
+    try:
+        grant = _issue_grant(writer, client_order_id="bt-ord-sub-01")
+        req = OrderRequest(
+            symbol="NSE:22",
+            side=OrderSide.BUY,
+            order_type=OrderType.LIMIT,
+            quantity=Decimal("30"),
+            quantity_unit="shares",
+            price=Decimal("1350.00"),
+            client_order_id="bt-ord-sub-01",
+            strategy_id="strat-alpha",
+        )
+        outcome = writer.send_single_write(grant, "place_order", req)
+        assert outcome.status == WriteStatus.SENT
+        assert outcome.execution_unknown is False
+        assert outcome.order is not None
+        # CRITICAL regression guard: placeorder returns only brokerOrderId -> SUBMITTED, filled=0!
+        assert outcome.order.status == OrderLifecycleStatus.SUBMITTED
+        assert outcome.order.filled_quantity == Decimal("0")
+        assert outcome.order.order_id == "26081900044170"
+        assert outcome.order.client_order_id == "bt-ord-sub-01"
+        assert outcome.order.strategy_id == "strat-alpha"
+
+        # Single-use WriteAdmissionGrant replay MUST fail closed before wire I/O
+        with pytest.raises(WriteAdmissionDeniedError):
+            writer.send_single_write(grant, "place_order", req)
+
+        # Atomic amend_order via tracked client_order_id
+        amend_grant = _issue_grant(
+            writer, intent_id="intent-002", client_order_id="bt-ord-amend-01"
+        )
+        amend_req = AmendOrderRequest(
+            symbol="NSE:22",
+            client_order_id="bt-ord-sub-01",
+            new_quantity=Decimal("45"),
+            quantity_unit="shares",
+            new_price=Decimal("1355.50"),
+        )
+        amend_out = writer.send_single_write(amend_grant, "amend_order", amend_req)
+        assert amend_out.status == WriteStatus.SENT
+        assert amend_out.order is not None
+        assert amend_out.order.quantity == Decimal("45")
+        assert amend_out.order.price == Decimal("1355.50")
+
+        # Cancel order via tracked client_order_id
+        cancel_grant = _issue_grant(writer, intent_id="intent-003", client_order_id="bt-ord-can-01")
+        cancel_req = CancelOrderRequest(
+            symbol="NSE:22",
+            client_order_id="bt-ord-sub-01",
+        )
+        cancel_out = writer.send_single_write(cancel_grant, "cancel_order", cancel_req)
+        assert cancel_out.status == WriteStatus.SENT
+        assert cancel_out.order is not None
+        assert cancel_out.order.status == OrderLifecycleStatus.CANCELED
+    finally:
+        feed.disconnect()
+
+
+def test_sebi_2026_market_order_prohibition_and_lot_tick_definite_rejects() -> None:
+    recorded: list[httpx.Request] = []
+    feed = AliceBlueRequestDataStock(
+        environment="sandbox",
+        custom_rest_url=SANDBOX_TEST_BASE_URL,
+        user_id=DEMO_USER_ID,
+        user_session=DEMO_USER_SESSION,
+        transport=build_aliceblue_mock_transport(recorded_requests=recorded),
+    )
+    nifty_spec = InstrumentSpec(
+        instrument_id=InstrumentId(
+            venue="ALICEBLUE",
+            market_type="STK",
+            canonical_symbol="NFO:54957",
+            native_symbol="54957",
+        ),
+        native_quantity_unit="shares",
+        tick_size=Decimal("0.05"),
+        lot_size=Decimal("50"),
+        min_qty=Decimal("50"),
+        max_qty=Decimal("50000000"),
+    )
+    writer = AliceBlueDirectWriteProvider(
+        feed,
+        spec_resolver=lambda sym: nifty_spec if sym == "NFO:54957" else None,
+    )
+    try:
+        # 1. Unprotected MARKET order rejected pre-wire under SEBI 2026 Retail Algo Framework
+        g1 = _issue_grant(writer, intent_id="i-mkt", client_order_id="c-mkt")
+        mkt_req = OrderRequest(
+            symbol="NSE:22",
+            side=OrderSide.BUY,
+            order_type=OrderType.MARKET,
+            quantity=Decimal("10"),
+            quantity_unit="shares",
+        )
+        out_mkt = writer.send_single_write(g1, "place_order", mkt_req)
+        assert out_mkt.status == WriteStatus.DEFINITE_REJECT
+        assert out_mkt.error_code == "SEBI_MARKET_ORDER_PROHIBITED"
+        assert len(recorded) == 0
+
+        # 2. Lot-size non-multiple rejected pre-wire with EC954
+        g2 = _issue_grant(writer, intent_id="i-lot", client_order_id="c-lot")
+        lot_req = OrderRequest(
+            symbol="NFO:54957",
+            side=OrderSide.BUY,
+            order_type=OrderType.LIMIT,
+            quantity=Decimal("25"),
+            quantity_unit="shares",
+            price=Decimal("84.00"),
+        )
+        out_lot = writer.send_single_write(g2, "place_order", lot_req)
+        assert out_lot.status == WriteStatus.DEFINITE_REJECT
+        assert out_lot.error_code == "EC954"
+        assert len(recorded) == 0
+
+        # 3. Tick-size non-multiple rejected pre-wire with EC957
+        g3 = _issue_grant(writer, intent_id="i-tick", client_order_id="c-tick")
+        tick_req = OrderRequest(
+            symbol="NFO:54957",
+            side=OrderSide.BUY,
+            order_type=OrderType.LIMIT,
+            quantity=Decimal("50"),
+            quantity_unit="shares",
+            price=Decimal("84.03"),
+        )
+        out_tick = writer.send_single_write(g3, "place_order", tick_req)
+        assert out_tick.status == WriteStatus.DEFINITE_REJECT
+        assert out_tick.error_code == "EC957"
+        assert len(recorded) == 0
+    finally:
+        feed.disconnect()
+
+
+def test_ec097_ip_restriction_definite_reject_vs_ec003_and_timeout_execution_unknown() -> None:
+    errors = load_golden("errors.json")
+    req = OrderRequest(
+        symbol="NSE:22",
+        side=OrderSide.BUY,
+        order_type=OrderType.LIMIT,
+        quantity=Decimal("10"),
+        quantity_unit="shares",
+        price=Decimal("1350.00"),
+    )
+
+    # 1. EC097 IP restriction -> DEFINITE_REJECT (order never accepted by OMS)
+    ip_feed = AliceBlueRequestDataStock(
+        environment="sandbox",
+        custom_rest_url=SANDBOX_TEST_BASE_URL,
+        user_id=DEMO_USER_ID,
+        user_session=DEMO_USER_SESSION,
+        transport=build_aliceblue_mock_transport(
+            overrides={"/open-api/od/v1/orders/placeorder": errors["ip_restriction"]}
+        ),
+    )
+    ip_writer = AliceBlueDirectWriteProvider(ip_feed)
+    try:
+        g_ip = _issue_grant(ip_writer, intent_id="i-ip", client_order_id="c-ip")
+        out_ip = ip_writer.send_single_write(g_ip, "place_order", req)
+        assert out_ip.status == WriteStatus.DEFINITE_REJECT
+        assert out_ip.error_code == "EC097"
+        assert out_ip.execution_unknown is False
+    finally:
+        ip_feed.disconnect()
+
+    # 2. EC003 ambiguous system error -> EXECUTION_UNKNOWN (wire_attempts == 1)
+    ec003_attempts = 0
+
+    def _ec003_handler(_req: httpx.Request) -> httpx.Response:
+        nonlocal ec003_attempts
+        ec003_attempts += 1
+        return httpx.Response(200, json=errors["system_ambiguous"])
+
+    amb_feed = AliceBlueRequestDataStock(
+        environment="sandbox",
+        custom_rest_url=SANDBOX_TEST_BASE_URL,
+        user_id=DEMO_USER_ID,
+        user_session=DEMO_USER_SESSION,
+        max_read_retries=3,
+        transport=build_aliceblue_mock_transport(
+            overrides={"/open-api/od/v1/orders/placeorder": _ec003_handler}
+        ),
+    )
+    amb_writer = AliceBlueDirectWriteProvider(amb_feed)
+    try:
+        g_amb = _issue_grant(amb_writer, intent_id="i-ec003", client_order_id="c-ec003")
+        out_amb = amb_writer.send_single_write(g_amb, "place_order", req)
+        assert out_amb.status == WriteStatus.EXECUTION_UNKNOWN
+        assert out_amb.execution_unknown is True
+        assert out_amb.error_code == "EC003"
+        assert ec003_attempts == 1
+    finally:
+        amb_feed.disconnect()
+
+    # 3. Post-send ReadTimeout -> EXECUTION_UNKNOWN (wire_attempts == 1, zero retries)
+    timeout_attempts = 0
+
+    def _timeout_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal timeout_attempts
+        timeout_attempts += 1
+        raise httpx.ReadTimeout("simulated broker gateway timeout", request=request)
+
+    to_feed = AliceBlueRequestDataStock(
+        environment="sandbox",
+        custom_rest_url=SANDBOX_TEST_BASE_URL,
+        user_id=DEMO_USER_ID,
+        user_session=DEMO_USER_SESSION,
+        max_read_retries=3,
+        transport=build_aliceblue_mock_transport(
+            overrides={"/open-api/od/v1/orders/placeorder": _timeout_handler}
+        ),
+    )
+    to_writer = AliceBlueDirectWriteProvider(to_feed)
+    try:
+        g_to = _issue_grant(to_writer, intent_id="i-to", client_order_id="c-to")
+        out_to = to_writer.send_single_write(g_to, "place_order", req)
+        assert out_to.status == WriteStatus.EXECUTION_UNKNOWN
+        assert out_to.execution_unknown is True
+        assert timeout_attempts == 1
+    finally:
+        to_feed.disconnect()

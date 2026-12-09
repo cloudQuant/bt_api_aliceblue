@@ -81,9 +81,13 @@ class AliceBlueTradeData(TradeData):
             else str(row.get("tradingSymbol") or self.symbol_name or "")
         )
         self.trade_id = str(row.get("exchangeTradeId") or "").strip() or None
-        self.order_id = str(row.get("brokerOrderId") or row.get("exchangeOrderId") or "").strip() or None
+        self.order_id = (
+            str(row.get("brokerOrderId") or row.get("exchangeOrderId") or "").strip() or None
+        )
         side_raw = str(row.get("transactionType") or "").strip().upper()
-        self.trade_side = "SELL" if side_raw in {"SELL", "S"} else ("BUY" if side_raw in {"BUY", "B"} else None)
+        self.trade_side = (
+            "SELL" if side_raw in {"SELL", "S"} else ("BUY" if side_raw in {"BUY", "B"} else None)
+        )
         self.trade_type = str(row.get("product") or "").strip().upper() or None
         self.trade_price = opt_decimal_float(row.get("tradedPrice"))
         self.trade_volume = opt_decimal_float(row.get("filledQuantity"))

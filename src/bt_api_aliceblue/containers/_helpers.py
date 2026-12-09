@@ -50,7 +50,7 @@ def decode_aliceblue_json(raw: Any, *, container_name: str) -> Any:
 
 
 def extract_result_rows(raw: Any) -> list[Mapping[str, Any]]:
-    """Extract list of row dicts from Aliceblue `{"result": [...]}` or `{"data": [...]}` envelopes."""
+    """Extract row dicts from Aliceblue `{"result": [...]}` or `{"data": [...]}` envelopes."""
     if isinstance(raw, list):
         return [r for r in raw if isinstance(r, Mapping)]
     if isinstance(raw, Mapping):

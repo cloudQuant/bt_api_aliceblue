@@ -58,9 +58,7 @@ def _extract_contract_rows(payload: Any) -> Sequence[Mapping[str, Any]]:
         collected: list[Mapping[str, Any]] = []
         for k, v in payload.items():
             if str(k).strip().upper() in VALID_ALICEBLUE_EXCHANGES and isinstance(v, list):
-                for item in v:
-                    if isinstance(item, Mapping):
-                        collected.append(item)
+                collected.extend(item for item in v if isinstance(item, Mapping))
         if collected:
             return collected
         if any(k in payload for k in ("token", "Token", "instrumentId", "instrument_id")):
@@ -101,7 +99,7 @@ def project_aliceblue_instrument_rules(
     *,
     market_type: str = "STK",
 ) -> tuple[InstrumentSpec, ...]:
-    """Project official Aliceblue Contract Master JSON/CSV rows into frozen `InstrumentSpec` tuples."""
+    """Project Aliceblue Contract Master JSON/CSV rows into frozen `InstrumentSpec` tuples."""
     norm_mkt = str(market_type or "STK").strip().upper()
     rows = _extract_contract_rows(payload)
     specs: list[InstrumentSpec] = []
@@ -110,9 +108,12 @@ def project_aliceblue_instrument_rules(
         raw_exch = _get_ci(row, "exch", "exchange", "exchangename")
         if raw_exch is None:
             continue
+        exch_cand = str(raw_exch).strip().upper()
         try:
-            exch = normalize_aliceblue_exchange(str(raw_exch))
-        except Exception:
+            exch = normalize_aliceblue_exchange(exch_cand)
+        except ValueError:
+            continue
+        except Exception:  # noqa: S112
             continue
 
         raw_tok = _get_ci(row, "token", "instrumentId", "instrument_id", "scrip_token")

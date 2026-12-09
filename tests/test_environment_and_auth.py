@@ -1,0 +1,174 @@
+"""Tests for Aliceblue environment separation (`live`/`sandbox`/`paper`) and SSO/JWT auth."""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+from datetime import UTC, datetime
+
+import pytest
+from bt_api_base.contracts.errors import ContractError
+
+from bt_api_aliceblue.auth import (
+    build_aliceblue_headers,
+    build_noren_ws_connect_payload,
+    build_order_ws_subscribe_payload,
+    build_sso_login_url,
+    compute_aliceblue_checksum,
+    compute_noren_ws_susertoken,
+    extract_aliceblue_credentials,
+    extract_sso_callback_params,
+    is_session_expired,
+    resolve_base_url,
+)
+from bt_api_aliceblue.environment import (
+    LIVE_MARKET_WS_URL,
+    LIVE_ORDER_WS_URL,
+    LIVE_REST_BASE_URL,
+    PAPER_LOCAL_REST_BASE_URL,
+    parse_aliceblue_environment,
+    resolve_endpoint_profile,
+    validate_environment_url,
+)
+from tests.conftest import (
+    DEMO_API_SECRET,
+    DEMO_APP_CODE,
+    DEMO_AUTH_CODE,
+    DEMO_USER_ID,
+    DEMO_USER_SESSION,
+    SANDBOX_TEST_BASE_URL,
+)
+
+
+def _make_jwt(exp_epoch: int) -> str:
+    header = base64.urlsafe_b64encode(b'{"alg":"RS256","typ":"JWT"}').decode().rstrip("=")
+    payload = (
+        base64.urlsafe_b64encode(json.dumps({"exp": exp_epoch, "sub": "u1"}).encode())
+        .decode()
+        .rstrip("=")
+    )
+    return f"{header}.{payload}.sig"
+
+
+def test_live_vs_paper_vs_sandbox_url_separation() -> None:
+    live_prof = resolve_endpoint_profile("live")
+    paper_prof = resolve_endpoint_profile("paper")
+    sandbox_prof = resolve_endpoint_profile("sandbox", custom_rest_url=SANDBOX_TEST_BASE_URL)
+
+    assert live_prof.rest_base_url == LIVE_REST_BASE_URL == "https://a3.aliceblueonline.com"
+    assert live_prof.market_ws_url == LIVE_MARKET_WS_URL
+    assert live_prof.order_ws_url == LIVE_ORDER_WS_URL
+
+    # Regression check for legacy defect where PAPER_BASE_URL == LIVE_BASE_URL
+    assert paper_prof.rest_base_url == PAPER_LOCAL_REST_BASE_URL
+    assert paper_prof.rest_base_url != live_prof.rest_base_url
+    assert resolve_base_url(paper=True) != resolve_base_url(paper=False)
+
+    assert sandbox_prof.rest_base_url == SANDBOX_TEST_BASE_URL
+    assert sandbox_prof.market_ws_url == "wss://sandbox-aliceblue.example/NorenWS"
+    assert (
+        sandbox_prof.order_ws_url
+        == "wss://sandbox-aliceblue.example/open-api/order-notify/websocket"
+    )
+
+
+def test_environment_cross_host_fail_closed_guards() -> None:
+    # Sandbox without explicit custom_rest_url fails closed (no public retail sandbox host exists)
+    with pytest.raises(ContractError, match="no public retail sandbox"):
+        resolve_endpoint_profile("sandbox")
+
+    # Paper and sandbox must NEVER point at live Aliceblue hosts
+    for live_url in (
+        "https://a3.aliceblueonline.com",
+        "https://ant.aliceblueonline.com",
+        "https://v2api.aliceblueonline.com",
+        "wss://ws1.aliceblueonline.com/NorenWS",
+    ):
+        with pytest.raises(ContractError, match="forbidden from targeting live host"):
+            validate_environment_url("paper", live_url)
+        with pytest.raises(ContractError, match="forbidden from targeting live host"):
+            validate_environment_url("sandbox", live_url)
+
+    # Live must NEVER point at paper/sandbox hosts
+    with pytest.raises(ContractError, match="forbidden from targeting"):
+        validate_environment_url("live", PAPER_LOCAL_REST_BASE_URL)
+    with pytest.raises(ContractError, match="forbidden from targeting"):
+        validate_environment_url("live", SANDBOX_TEST_BASE_URL)
+
+    # Conflicting paper flag and environment token
+    with pytest.raises(ContractError, match="Conflicting environment config"):
+        parse_aliceblue_environment("live", paper=True)
+    with pytest.raises(ContractError, match="Conflicting environment config"):
+        parse_aliceblue_environment("paper", paper=False)
+
+
+def test_sso_url_callback_and_sha256_checksum() -> None:
+    sso_url = build_sso_login_url(DEMO_APP_CODE, environment="live")
+    assert sso_url == f"https://ant.aliceblueonline.com/?appcode={DEMO_APP_CODE}"
+
+    uid, acode = extract_sso_callback_params(
+        f"https://strategy.example/callback?authCode={DEMO_AUTH_CODE}&userId={DEMO_USER_ID}"
+    )
+    assert uid == DEMO_USER_ID
+    assert acode == DEMO_AUTH_CODE
+
+    expected_hex = hashlib.sha256(
+        f"{DEMO_USER_ID}{DEMO_AUTH_CODE}{DEMO_API_SECRET}".encode()
+    ).hexdigest()
+    actual_hex = compute_aliceblue_checksum(
+        user_id=uid,
+        auth_code=acode,
+        api_secret=DEMO_API_SECRET,
+    )
+    assert actual_hex == expected_hex
+
+
+def test_bearer_jwt_header_and_rejection_of_legacy_space_token() -> None:
+    kwargs = {"user_session": DEMO_USER_SESSION, "user_id": DEMO_USER_ID}
+    binding = extract_aliceblue_credentials(kwargs)
+    assert kwargs == {}
+
+    headers = build_aliceblue_headers(binding)
+    assert headers["Authorization"] == f"Bearer {DEMO_USER_SESSION}"
+    assert headers["Content-Type"] == "application/json"
+
+    # Reject legacy V1 'Bearer <username> <session_id>' space-delimited token
+    legacy_kwargs = {"user_session": "912444 legacySessionToken123"}
+    legacy_binding = extract_aliceblue_credentials(legacy_kwargs)
+    with pytest.raises(ContractError, match="without spaces"):
+        build_aliceblue_headers(legacy_binding)
+
+    # Reject expired JWT session offline (EC087)
+    expired_jwt = _make_jwt(1_700_000_000)
+    assert is_session_expired(expired_jwt, now_utc=datetime(2026, 12, 10, tzinfo=UTC)) is True
+    exp_binding = extract_aliceblue_credentials({"user_session": expired_jwt})
+    with pytest.raises(ContractError, match="expired"):
+        build_aliceblue_headers(exp_binding)
+
+
+def test_noren_ws_double_sha256_susertoken_and_order_ws_payload() -> None:
+    first = hashlib.sha256(DEMO_USER_SESSION.encode("utf-8")).hexdigest()
+    expected_susertoken = hashlib.sha256(first.encode("utf-8")).hexdigest()
+    assert compute_noren_ws_susertoken(DEMO_USER_SESSION) == expected_susertoken
+
+    noren_frame = build_noren_ws_connect_payload(
+        client_id=DEMO_USER_ID,
+        user_session=DEMO_USER_SESSION,
+    )
+    assert noren_frame == {
+        "susertoken": expected_susertoken,
+        "t": "c",
+        "actid": f"{DEMO_USER_ID}_API",
+        "uid": f"{DEMO_USER_ID}_API",
+        "source": "API",
+    }
+
+    order_frame = build_order_ws_subscribe_payload(
+        order_token="ord_tok_demo_912444",
+        user_id=DEMO_USER_ID,
+    )
+    assert order_frame == {
+        "orderToken": "ord_tok_demo_912444",
+        "userId": DEMO_USER_ID,
+    }

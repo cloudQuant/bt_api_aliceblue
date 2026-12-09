@@ -101,7 +101,6 @@ check_untyped_defs = true
 disallow_untyped_defs = true
 
 [tool.pytest.ini_options]
-asyncio_default_fixture_loop_scope = "function"
 markers = [
     "unit: Fast offline unit and contract tests",
     "network: Live/Sandbox network integration tests",

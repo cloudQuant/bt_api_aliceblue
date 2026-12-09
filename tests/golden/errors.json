@@ -1,0 +1,40 @@
+{
+  "session_expired": {
+    "status": "Not_ok",
+    "errorCode": "EC087",
+    "message": "Session Expired"
+  },
+  "ip_restriction": {
+    "status": "Not_ok",
+    "errorCode": "EC097",
+    "message": "IP restriction: You are not allowed to place the order"
+  },
+  "empty_orders": {
+    "status": "Not_ok",
+    "errorCode": "EC916",
+    "message": "No orders found for this user."
+  },
+  "empty_positions": {
+    "status": "Not_ok",
+    "errorCode": "EC920",
+    "message": "No positions found for this user."
+  },
+  "lot_size_error": {
+    "status": "Not_ok",
+    "errorCode": "EC954",
+    "message": "'quantity' should be a multiple of the lot size."
+  },
+  "system_ambiguous": {
+    "status": "Not_ok",
+    "errorCode": "EC003",
+    "message": "An error occurred. Please try again later."
+  },
+  "chart_market_hours": {
+    "stat": "Not_Ok",
+    "emsg": "Data not available at market time. Please try after market hours or Session Expired"
+  },
+  "auth_invalid_code": {
+    "stat": "Not_ok",
+    "emsg": "Invalid auth code"
+  }
+}

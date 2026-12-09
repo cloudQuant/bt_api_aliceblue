@@ -155,9 +155,9 @@ def parse_aliceblue_timestamp_utc(raw_ts: Any) -> datetime:
         hh, mm = parts[0], parts[1]
         ss = parts[2] if len(parts) == 3 else 0
         if 0 <= hh <= 23 and 0 <= mm <= 59 and 0 <= ss <= 59:
-            return datetime(today_ist.year, today_ist.month, today_ist.day, hh, mm, ss, tzinfo=_IST).astimezone(
-                UTC
-            )
+            return datetime(
+                today_ist.year, today_ist.month, today_ist.day, hh, mm, ss, tzinfo=_IST
+            ).astimezone(UTC)
 
     for fmt in _IST_DATETIME_FORMATS:
         try:
@@ -176,13 +176,13 @@ def parse_aliceblue_timestamp_utc(raw_ts: Any) -> datetime:
 
 
 def normalize_chart_resolution(timeframe: str) -> str:
-    """Normalize timeframe to official Aliceblue `ChartAPIService/api/chart/history` `resolution`."""
+    """Normalize timeframe to official Aliceblue `ChartAPIService/api/chart/history` resolution."""
     key = str(timeframe or "").strip().lower()
     resolved = SUPPORTED_ALICEBLUE_RESOLUTIONS.get(key)
     if resolved is None:
         raise ContractError(
             f"[ALICEBLUE] Unsupported chart timeframe {timeframe!r}; "
-            "official Aliceblue Historical Data API supports only '1' ('1m'/'1Min') and 'D' ('1d'/'1D')"
+            "Aliceblue Historical Data API supports only '1' ('1m'/'1Min') and 'D' ('1d'/'1D')"
         )
     return resolved
 
@@ -200,14 +200,14 @@ def resolve_order_quantity(
     request: OrderRequest,
     spec: InstrumentSpec | None = None,
 ) -> tuple[int, Decimal]:
-    """Convert `OrderRequest` quantity into Aliceblue integer `quantity` (units/shares) and `Decimal`.
+    """Convert `OrderRequest` quantity into Aliceblue integer unit `quantity` and `Decimal`.
 
     Note on Aliceblue OD V1 wire semantics:
-    Unlike MOFSL (`quantityinlot`), Aliceblue `POST /open-api/od/v1/orders/placeorder` and `/modify`
+    Unlike MOFSL (`quantityinlot`), Aliceblue `orders/placeorder` and `orders/modify`
     take `quantity` in **units/shares** and enforce `EC954` (`'quantity' should be a multiple of the
     lot size`) and `EC948` (`'quantity' cannot exceed 50,000,000`).
-    - When `quantity_unit == "lots"`, we multiply `lots * spec.lot_size` to produce exact unit quantity.
-    - When `quantity_unit in {"shares", "base"}`, we verify `quantity % spec.lot_size == 0`.
+    - When `quantity_unit == "lots"`, multiply `lots * spec.lot_size` to produce unit quantity.
+    - When `quantity_unit in {"shares", "base"}`, verify `quantity % spec.lot_size == 0`.
     """
     lot_size = spec.lot_size if spec is not None and spec.lot_size > Decimal("0") else Decimal("1")
     qty = request.quantity

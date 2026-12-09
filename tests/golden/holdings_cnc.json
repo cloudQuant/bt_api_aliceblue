@@ -1,0 +1,25 @@
+{
+  "status": "Ok",
+  "message": "Success",
+  "result": [
+    {
+      "isin": "INE669E01016",
+      "nseInstrumentId": "14366",
+      "bseInstrumentId": "532822",
+      "nseTradingSymbol": "IDEA-EQ",
+      "bseTradingSymbol": "IDEA",
+      "previousDayClose": 7.17,
+      "product": "DELIVERY",
+      "formattedInstrumentName": "IDEA",
+      "averageTradedPrice": 7.17,
+      "collateralQuantity": 0,
+      "authorizedQuantity": 0,
+      "dpQuantity": 36,
+      "totalQuantity": 36,
+      "t1Quantity": 0,
+      "ltp": 8.12,
+      "sellableQty": 36,
+      "investedPrice": 7.17
+    }
+  ]
+}

@@ -5,8 +5,8 @@ IMPORTANT EVIDENCE BOUNDARY:
   `https://a3.aliceblueonline.com`).
 - Therefore, this local paper ledger is ONLY active when `execution_backend == "local_paper"`
   (`environment == "paper"`).
-- Every snapshot emitted here carries `venue_extensions["execution_backend"] = "local_paper"` and
-  `venue_extensions["simulated"] = True` so local paper state is NEVER confused with real broker I/O.
+- Every snapshot emitted here carries `venue_extensions["execution_backend"] = "local_paper"`
+  and `venue_extensions["simulated"] = True` so local paper state is never confused with live I/O.
 - Unlike the legacy fake adapter (which immediately marked every `place_order` as `"complete"` /
   `FILLED`), resting `LIMIT` orders stay `OrderLifecycleStatus.OPEN` (`filled_quantity=0`) unless
   their price crosses an explicitly seeded BBO (`seed_ticker`), and SEBI April 2026 Market-Order
@@ -552,7 +552,9 @@ class AliceBluePaperExecutionMixin:
                     route=self.descriptor.route_key,
                     native_identity=native_id,
                     error_code="EC997",
-                    error_message=f"Order is already {existing.status.value} and cannot be canceled",
+                    error_message=(
+                        f"Order is already {existing.status.value} and cannot be canceled"
+                    ),
                 )
 
             self._release_paper_order_lock_locked(existing.order_id)

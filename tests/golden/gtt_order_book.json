@@ -1,0 +1,28 @@
+{
+  "status": "Ok",
+  "message": "Success",
+  "result": [
+    {
+      "gttType": "LTP_A_O",
+      "orderNo": "25062500000298",
+      "tradingSymbol": "TCS-EQ",
+      "exchange": "NSE",
+      "token": "11536",
+      "remarks": "bt-gtt-01",
+      "validity": "GTT",
+      "orderTime": "16:37:17 25-06-2026",
+      "priceprecision": "2",
+      "lotSize": "1",
+      "tickSize": "0.05",
+      "transType": "BUY",
+      "priceType": "LIMIT",
+      "qty": "10",
+      "price": "3599.00",
+      "product": "LONGTERM",
+      "gttValue": "3599.00",
+      "orderType": "REGULAR",
+      "disclosedQty": "",
+      "formattedInsName": "TCS-EQ"
+    }
+  ]
+}

@@ -1,0 +1,32 @@
+{
+  "status": "Ok",
+  "message": "Success",
+  "result": [
+    {
+      "data": [
+        {
+          "CE": {
+            "forInsName": "NIFTY 25th AUG 23600 CE",
+            "gval": "0",
+            "ltp": "517.8",
+            "oi": "256295.0",
+            "pdc": "634.8",
+            "pdoi": "239980",
+            "token": "61517",
+            "tradingsymbol": "NIFTY25AUG26C23600"
+          },
+          "PE": {
+            "forInsName": "NIFTY 25th AUG 23600 PE",
+            "gval": "0",
+            "ltp": "11.25",
+            "oi": "4420520.0",
+            "pdc": "8.55",
+            "pdoi": "3432130",
+            "token": "61518",
+            "tradingsymbol": "NIFTY25AUG26P23600"
+          }
+        }
+      ]
+    }
+  ]
+}

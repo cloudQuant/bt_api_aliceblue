@@ -45,9 +45,7 @@ class AliceBlueBarData(BarData):
         if self.has_been_init_data:
             return self
         if not self.has_been_json_encoded:
-            self.bar_data = decode_aliceblue_json(
-                self.bar_info, container_name=type(self).__name__
-            )
+            self.bar_data = decode_aliceblue_json(self.bar_info, container_name=type(self).__name__)
             self.has_been_json_encoded = True
 
         rows = extract_result_rows(self.bar_data)

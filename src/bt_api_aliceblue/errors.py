@@ -10,7 +10,7 @@ Grounded 1-to-1 in official Aliceblue Error Codes documentation:
 Two official Aliceblue JSON envelope dialects are handled seamlessly:
 1. OD V1 / Multi-OHLC / OptionChain / OrderNotify:
    - Success: `{"status": "Ok", "message": "Success" | "200", "result": [...]}`
-   - Failure: `{"status": "Not_ok" | "Not_Ok" | "Error", "message": "...", "errorCode": "EC...", ...}`
+   - Failure: `{"status": "Not_ok" | "Not_Ok" | "Error", "errorCode": "EC...", ...}`
 2. Session Exchange (`getUserDetails`) & Historical Chart (`api/chart/history`):
    - Success: `{"stat": "Ok", ...}`
    - Failure: `{"stat": "Not_ok" | "Not_Ok", "emsg": "..."}`
@@ -67,7 +67,10 @@ ALICEBLUE_ERROR_MAP: dict[str, tuple[UnifiedErrorCode | None, str]] = {
     # System / General
     "EC003": (UnifiedErrorCode.INTERNAL_ERROR, "An error occurred. Please try again later."),
     # Session / Permissions / Static IP / Account restrictions (EC082..EC097)
-    "EC082": (UnifiedErrorCode.MISSING_PARAMETER, "Invalid parameter: 'deviceId' cannot be empty or null."),
+    "EC082": (
+        UnifiedErrorCode.MISSING_PARAMETER,
+        "Invalid parameter: 'deviceId' cannot be empty or null.",
+    ),
     "EC086": (
         UnifiedErrorCode.PERMISSION_DENIED,
         "You are a read-only user and are not allowed to place, modify, or cancel orders.",
@@ -128,16 +131,34 @@ ALICEBLUE_ERROR_MAP: dict[str, tuple[UnifiedErrorCode | None, str]] = {
     ),
     "EC843": (UnifiedErrorCode.INVALID_ORDER, "Only price and quantity fields can be modified."),
     "EC844": (UnifiedErrorCode.INVALID_ORDER, "Only price and order type fields can be modified."),
-    "EC846": (UnifiedErrorCode.INVALID_PRICE, "SL trigger price is out of allowed range below price."),
-    "EC847": (UnifiedErrorCode.INVALID_PRICE, "SL trigger price is out of allowed range above price."),
+    "EC846": (
+        UnifiedErrorCode.INVALID_PRICE,
+        "SL trigger price is out of allowed range below price.",
+    ),
+    "EC847": (
+        UnifiedErrorCode.INVALID_PRICE,
+        "SL trigger price is out of allowed range above price.",
+    ),
     "EC848": (UnifiedErrorCode.INVALID_PRICE, "Price should be higher than the SL trigger price."),
     "EC849": (UnifiedErrorCode.INVALID_PRICE, "Price should be lower than the SL trigger price."),
-    "EC850": (UnifiedErrorCode.INVALID_PRICE, "Price must be above the SL trigger price threshold."),
-    "EC851": (UnifiedErrorCode.INVALID_PRICE, "Price must be below the SL trigger price threshold."),
+    "EC850": (
+        UnifiedErrorCode.INVALID_PRICE,
+        "Price must be above the SL trigger price threshold.",
+    ),
+    "EC851": (
+        UnifiedErrorCode.INVALID_PRICE,
+        "Price must be below the SL trigger price threshold.",
+    ),
     "EC852": (UnifiedErrorCode.INVALID_PARAMETER, "This product is not allowed."),
     "EC855": (UnifiedErrorCode.UNSUPPORTED_OPERATION, "Modification is not allowed."),
-    "EC856": (UnifiedErrorCode.INVALID_PRICE, "SL trigger price should be less than main leg price."),
-    "EC857": (UnifiedErrorCode.INVALID_PRICE, "SL trigger price should be more than main leg price."),
+    "EC856": (
+        UnifiedErrorCode.INVALID_PRICE,
+        "SL trigger price should be less than main leg price.",
+    ),
+    "EC857": (
+        UnifiedErrorCode.INVALID_PRICE,
+        "SL trigger price should be more than main leg price.",
+    ),
     "EC858": (UnifiedErrorCode.PERMISSION_DENIED, "Order placement not allowed for this exchange."),
     "EC865": (
         UnifiedErrorCode.INVALID_PARAMETER,
@@ -216,7 +237,10 @@ ALICEBLUE_ERROR_MAP: dict[str, tuple[UnifiedErrorCode | None, str]] = {
     ),
     "EC947": (UnifiedErrorCode.INVALID_SYMBOL, "'instrumentId' does not exist."),
     "EC948": (UnifiedErrorCode.PARAMETER_OUT_OF_RANGE, "'quantity' cannot exceed 50,000,000."),
-    "EC950": (UnifiedErrorCode.MISSING_PARAMETER, "'price' is required and cannot be empty or null."),
+    "EC950": (
+        UnifiedErrorCode.MISSING_PARAMETER,
+        "'price' is required and cannot be empty or null.",
+    ),
     "EC951": (
         UnifiedErrorCode.MISSING_PARAMETER,
         "'slTriggerPrice' is required and cannot be empty or null.",
@@ -239,7 +263,10 @@ ALICEBLUE_ERROR_MAP: dict[str, tuple[UnifiedErrorCode | None, str]] = {
     ),
     "EC967": (UnifiedErrorCode.INVALID_PRICE, "'trailingSlAmount' should be a positive number."),
     "EC968": (UnifiedErrorCode.INVALID_PRICE, "'trailingSlAmount' cannot be zero or negative."),
-    "EC969": (UnifiedErrorCode.INVALID_PARAMETER, "'Product' should be either 'NORMAL' or 'INTRADAY'."),
+    "EC969": (
+        UnifiedErrorCode.INVALID_PARAMETER,
+        "'Product' should be either 'NORMAL' or 'INTRADAY'.",
+    ),
     "EC970": (
         UnifiedErrorCode.INVALID_VOLUME,
         "'disclosedQuantity' is not applicable for this segment.",
@@ -268,7 +295,10 @@ ALICEBLUE_ERROR_MAP: dict[str, tuple[UnifiedErrorCode | None, str]] = {
         UnifiedErrorCode.UNSUPPORTED_OPERATION,
         "SpanMargin is not allowed for 'NSEEQ' and 'BSEEQ'.",
     ),
-    "EC988": (UnifiedErrorCode.INVALID_PARAMETER, "'marketProtection' should be a positive number."),
+    "EC988": (
+        UnifiedErrorCode.INVALID_PARAMETER,
+        "'marketProtection' should be a positive number.",
+    ),
     "EC991": (
         UnifiedErrorCode.PRECISION_ERROR,
         "'disclosedQuantity' should be a multiple of the lot size.",
@@ -281,7 +311,10 @@ ALICEBLUE_ERROR_MAP: dict[str, tuple[UnifiedErrorCode | None, str]] = {
         UnifiedErrorCode.INVALID_ORDER,
         "Provided 'brokerOrderId' is not in a valid state to modify the order.",
     ),
-    "EC994": (UnifiedErrorCode.ORDER_NOT_FOUND, "The given 'brokerOrderId' is not in your order book."),
+    "EC994": (
+        UnifiedErrorCode.ORDER_NOT_FOUND,
+        "The given 'brokerOrderId' is not in your order book.",
+    ),
     "EC996": (UnifiedErrorCode.INVALID_ORDER, "'validity' of IOC is not allowed for AMO orders."),
     "EC997": (
         UnifiedErrorCode.ORDER_NOT_FOUND,
@@ -289,7 +322,7 @@ ALICEBLUE_ERROR_MAP: dict[str, tuple[UnifiedErrorCode | None, str]] = {
     ),
     "EC998": (
         UnifiedErrorCode.ORDER_NOT_FOUND,
-        "The specified order is not available in the order book, and order history cannot be retrieved.",
+        "The specified order is not available in the order book; order history unavailable.",
     ),
     "EC999": (
         UnifiedErrorCode.ORDER_NOT_FOUND,
@@ -412,7 +445,7 @@ def extract_aliceblue_code_and_message(payload: Mapping[str, Any]) -> tuple[str,
 
 
 def is_aliceblue_empty_result(payload: Any) -> bool:
-    """Return True if an Aliceblue response represents an empty account book (`EC916`/`920`/`922`/`926`)."""
+    """Return True if response represents an empty account book (`EC916`/`920`/`922`/`926`)."""
     if not isinstance(payload, Mapping):
         return False
     if is_aliceblue_payload_success(payload):
@@ -442,7 +475,13 @@ class AliceBlueErrorTranslator(DeclarativeErrorTranslator):
     """Declarative L1 error translator for Aliceblue (`error_translator_ref`)."""
 
     CODE_FIELDS: ClassVar[tuple[str, ...]] = ("errorCode", "errorcode", "error_code", "code")
-    MESSAGE_FIELDS: ClassVar[tuple[str, ...]] = ("emsg", "reason", "message", "infoMessage", "error")
+    MESSAGE_FIELDS: ClassVar[tuple[str, ...]] = (
+        "emsg",
+        "reason",
+        "message",
+        "infoMessage",
+        "error",
+    )
     ERROR_MAP: ClassVar[dict[Any, tuple[UnifiedErrorCode | None, str]]] = dict(ALICEBLUE_ERROR_MAP)
     normalize_code_to_str: ClassVar[bool] = True
 
@@ -474,7 +513,9 @@ class AliceBlueErrorTranslator(DeclarativeErrorTranslator):
             )
 
         msg_lower = msg.lower()
-        if (
+        if "data not available at market time" in msg_lower:
+            inferred = UnifiedErrorCode.MARKET_CLOSED
+        elif (
             "session expired" in msg_lower
             or "user does not login" in msg_lower
             or "please login" in msg_lower
@@ -489,8 +530,6 @@ class AliceBlueErrorTranslator(DeclarativeErrorTranslator):
             inferred = UnifiedErrorCode.INVALID_API_KEY
         elif "ip restriction" in msg_lower or "not allowed to place" in msg_lower:
             inferred = UnifiedErrorCode.PERMISSION_DENIED
-        elif "data not available at market time" in msg_lower:
-            inferred = UnifiedErrorCode.SERVICE_UNAVAILABLE
         elif "margin shortfall" in msg_lower or "insufficient margin" in msg_lower:
             inferred = UnifiedErrorCode.INSUFFICIENT_MARGIN
         elif "insufficient" in msg_lower and ("fund" in msg_lower or "balance" in msg_lower):
@@ -538,8 +577,8 @@ def classify_aliceblue_error(
         or "internal server error" in msg_lower
         or "please try again later" in msg_lower
     )
-    # Note: Historical Data's "Data not available at market time. Please try after market hours or Session Expired"
-    # is NOT an ambiguous write, and only an auth error if specifically Session Expired without market-hours hint
+    # Historical Data's market-hours message mentions 'Session Expired' as an alternative hint;
+    # treat it as MARKET_CLOSED rather than an ambiguous write or auth failure.
     if "data not available at market time" in msg_lower:
         is_ambiguous = False
         is_auth = False
@@ -570,7 +609,7 @@ def extract_aliceblue_error_from_exception(
     *,
     binding: CredentialBinding | None = None,
 ) -> AliceBlueClassifiedError | None:
-    """Parse JSON body embedded inside `RequestFailedError` if Aliceblue returned HTTP 4xx/5xx JSON."""
+    """Parse JSON body embedded in `RequestFailedError` when Aliceblue returns HTTP 4xx/5xx."""
     raw_text = str(exc).strip()
     idx = raw_text.find("{")
     if idx >= 0:

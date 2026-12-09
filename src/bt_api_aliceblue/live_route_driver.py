@@ -121,9 +121,7 @@ class AliceBlueLiveRouteDriver(AliceBluePaperExecutionMixin):
         self.execution_ids_trading_day_scoped: bool = descriptor.execution_ids_trading_day_scoped
         self._market_type = descriptor.market_type.strip().upper()
         if self._market_type != "STK":
-            raise ContractError(
-                f"[ALICEBLUE] Unsupported route market_type: {self._market_type!r}"
-            )
+            raise ContractError(f"[ALICEBLUE] Unsupported route market_type: {self._market_type!r}")
 
         self._account_id = str(getattr(route_config, "account_id", "aliceblue-default"))
         self._write_enabled = bool(getattr(route_config, "write_enabled", False))
@@ -173,13 +171,13 @@ class AliceBlueLiveRouteDriver(AliceBluePaperExecutionMixin):
         elif req_backend == "venue_sandbox":
             if self._environment == "live":
                 raise ContractError(
-                    "[ALICEBLUE] execution_backend='venue_sandbox' is forbidden when environment='live'"
+                    "[ALICEBLUE] execution_backend='venue_sandbox' is forbidden on 'live'"
                 )
             self._active_backend = "venue_sandbox"
         elif req_backend == "local_paper":
             if self._environment == "live":
                 raise ContractError(
-                    "[ALICEBLUE] execution_backend='local_paper' is forbidden when environment='live'"
+                    "[ALICEBLUE] execution_backend='local_paper' is forbidden on 'live'"
                 )
             self._active_backend = "local_paper"
         else:
@@ -238,7 +236,7 @@ class AliceBlueLiveRouteDriver(AliceBluePaperExecutionMixin):
         ):
             self._feed.disconnect()
             raise ContractError(
-                "[ALICEBLUE] Live production writes require options['allow_production_write']='true'"
+                "[ALICEBLUE] Live writes require options['allow_production_write']='true'"
             )
 
         self._specs: dict[str, InstrumentSpec] = build_default_aliceblue_specs("STK")
@@ -306,7 +304,7 @@ class AliceBlueLiveRouteDriver(AliceBluePaperExecutionMixin):
     def _require_remote_credentials(self, method_name: str) -> None:
         if not self._feed.has_credentials():
             raise WriteAdmissionDeniedError(
-                f"[{self.descriptor.route_key}] Missing/expired Aliceblue user_session for {method_name}"
+                f"[{self.descriptor.route_key}] Missing/expired user_session for {method_name}"
             )
 
     def _call_remote_read(self, reason: str, fn: Callable[[], _T]) -> _T:
@@ -431,7 +429,11 @@ class AliceBlueLiveRouteDriver(AliceBluePaperExecutionMixin):
         if msg_type in {"tk", "tf"}:
             tk_obj = AliceBlueTickerData(frame, canon, "STK", has_been_json_encoded=True)
             decs = tk_obj.extract_decimals_inr()
-            if decs["last_price"] is None and decs["bid_price"] is None and decs["ask_price"] is None:
+            if (
+                decs["last_price"] is None
+                and decs["bid_price"] is None
+                and decs["ask_price"] is None
+            ):
                 return None
             tk_snap = TickerSnapshot(
                 route=self.descriptor.route_key,
@@ -573,7 +575,7 @@ class AliceBlueLiveRouteDriver(AliceBluePaperExecutionMixin):
 
         if operation in {"cancel_all", "cancel_all_orders"}:
             raise CapabilityNotSupportedError(
-                "[ALICEBLUE___STK] Official Aliceblue Orders API provides no bulk cancel_all endpoint"
+                "[ALICEBLUE___STK] Aliceblue Orders API provides no bulk cancel_all endpoint"
             )
         if operation == "place_order":
             if not isinstance(request, OrderRequest):
@@ -738,8 +740,8 @@ class AliceBlueLiveRouteDriver(AliceBluePaperExecutionMixin):
         if self.is_remote_backend:
             raise CapabilityNotSupportedError(
                 f"[{self.descriptor.route_key}] Official Aliceblue ANT A3 Open API V2 has no REST "
-                f"5-level market depth endpoint for {canon}; subscribe to NorenWS depth (t='d') "
-                f"on wss://ws1.aliceblueonline.com/NorenWS to populate live 5-level OrderBookSnapshot"
+                f"5-level depth endpoint for {canon}; subscribe to NorenWS depth (t='d') "
+                f"on wss://ws1.aliceblueonline.com/NorenWS for live 5-level OrderBookSnapshot"
             )
 
         tk = self.get_ticker(canon)
@@ -960,9 +962,7 @@ class AliceBlueLiveRouteDriver(AliceBluePaperExecutionMixin):
             "holdings_unavailable",
             lambda: self._feed.get_holdings(product=product),
         )
-        payload = self._unwrap_remote_payload(
-            resp, reason="holdings_unavailable", allow_empty=True
-        )
+        payload = self._unwrap_remote_payload(resp, reason="holdings_unavailable", allow_empty=True)
         rows = extract_result_rows(payload)
         now_utc = datetime.now(UTC)
         out: list[PositionSnapshot] = []

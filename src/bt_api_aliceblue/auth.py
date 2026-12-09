@@ -48,7 +48,9 @@ _CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
 DEFAULT_USER_AGENT = "bt_api_aliceblue/1.0.0"
 
 ALICEBLUE_CREDENTIAL_SLOTS: tuple[CredentialSlotSpec, ...] = (
-    CredentialSlotSpec("api_key", ("app_code", "appcode", "app_key", "appkey", "public_key"), secret=True),
+    CredentialSlotSpec(
+        "api_key", ("app_code", "appcode", "app_key", "appkey", "public_key"), secret=True
+    ),
     CredentialSlotSpec("api_secret", ("apisecret", "secret_key", "secret"), secret=True),
     CredentialSlotSpec(
         "user_session",
@@ -192,9 +194,11 @@ def is_session_expired(
     jwt_exp = decode_jwt_exp_utc(clean)
     if jwt_exp is not None and now >= jwt_exp:
         return True
-    if enforce_ist_daily_cutoff and issued_at_utc is not None and now >= next_ist_6am_expiry(issued_at_utc):
-        return True
-    return False
+    return bool(
+        enforce_ist_daily_cutoff
+        and issued_at_utc is not None
+        and now >= next_ist_6am_expiry(issued_at_utc)
+    )
 
 
 def has_usable_aliceblue_session(
@@ -231,7 +235,8 @@ def build_sso_login_url(
         raise ContractError("[ALICEBLUE] app_code (api_key) is required to build SSO login URL")
     if environment == "paper" and not custom_rest_url:
         raise ContractError(
-            "[ALICEBLUE] Cannot build live SSO login URL when environment='paper' without custom_rest_url"
+            "[ALICEBLUE] Cannot build live SSO login URL when environment='paper' "
+            "without custom_rest_url"
         )
     profile = resolve_endpoint_profile(environment, custom_rest_url=custom_rest_url)
     query = urlencode({"appcode": clean_code})
@@ -275,7 +280,7 @@ def compute_aliceblue_checksum(
         raise ContractError("[ALICEBLUE] authCode must not be empty")
     if not sec:
         raise ContractError("[ALICEBLUE] apiSecret must not be empty")
-    digest_input = f"{uid}{acode}{sec}".encode("utf-8")
+    digest_input = f"{uid}{acode}{sec}".encode()
     return hashlib.sha256(digest_input).hexdigest()
 
 
@@ -350,7 +355,7 @@ def build_aliceblue_headers(
     user_agent: str = DEFAULT_USER_AGENT,
     extra_headers: Mapping[str, str] | None = None,
 ) -> dict[str, str]:
-    """Build official Aliceblue ANT A3 HTTP request headers (`Authorization: Bearer <userSession>`)."""
+    """Build official Aliceblue ANT A3 HTTP headers (`Authorization: Bearer <userSession>`)."""
     clean_ua = validate_no_control_chars(
         str(user_agent or DEFAULT_USER_AGENT).strip(), field_name="User-Agent"
     )

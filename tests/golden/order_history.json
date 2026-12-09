@@ -1,0 +1,42 @@
+{
+  "status": "Ok",
+  "message": "Success",
+  "result": [
+    {
+      "clientId": "912444",
+      "placedBy": "912444",
+      "brokerOrderId": "26081900044170",
+      "exchange": "NSE",
+      "exchangeOrderId": "1100000067912029",
+      "formattedInstrumentName": "ACC-EQ",
+      "tradingSymbol": "ACC-EQ",
+      "instrumentId": "22",
+      "transactionType": "BUY",
+      "quantity": 30,
+      "product": "LONGTERM",
+      "orderComplexity": "REGULAR",
+      "orderType": "LIMIT",
+      "price": 1350.0,
+      "averageTradedPrice": 0.0,
+      "slTriggerPrice": 0.0,
+      "validity": "DAY",
+      "disclosedQuantity": 0,
+      "orderTime": "2026-08-19 10:25:03",
+      "exchangeUpdateTime": "2026-08-19 10:25:04",
+      "rejectionReason": "",
+      "mainLegOrderId": "",
+      "cancelledQuantity": 0,
+      "pendingQuantity": 30,
+      "filledQuantity": 0,
+      "appKey": "",
+      "source": "API",
+      "orderTag": "bt-alpha-01",
+      "trailingSlAmount": 0,
+      "brokerUpdateTime": "2026-08-19 10:25:04",
+      "marketProtectionPercent": "",
+      "exchangeTimestamp": "2026-08-19 10:25:04",
+      "orderStatus": "OPEN",
+      "lotsize": 1
+    }
+  ]
+}

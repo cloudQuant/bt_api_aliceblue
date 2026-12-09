@@ -1,0 +1,16 @@
+{
+  "status": "Ok",
+  "message": "Success",
+  "result": [
+    {
+      "clientId": "912444",
+      "clientName": "DEMO TRADER",
+      "isTotpEnabled": "Y",
+      "isPoaProvided": "N",
+      "accountStatus": "Activated",
+      "exchanges": ["BSE", "BFO", "BCD", "CDS", "MCX", "NSE", "NFO", "NCOM"],
+      "products": ["LONGTERM", "INTRADAY", "MTF", "CO", "BO"],
+      "orderComplexity": ["REGULAR", "AMO", "BO", "CO"]
+    }
+  ]
+}

@@ -63,11 +63,25 @@ class AliceBlueBalanceData(BalanceData):
         self.available_margin = float(metrics["available_margin"])
         self.used_margin = float(metrics["used_margin"])
         self.unrealized_profit = float(metrics["unrealized_pnl"])
+        from decimal import Decimal
+
         self.max_withdraw_amount = float(
-            max(metrics["opening_cash"] - metrics["used_margin"] - metrics["blocked_for_payout"], 0)
+            max(
+                metrics["opening_cash"] - metrics["used_margin"] - metrics["blocked_for_payout"],
+                Decimal("0"),
+            )
         )
         self.has_been_init_data = True
         return self
+
+    def get_available(self) -> float | None:
+        return self.get_available_margin()
+
+    def get_locked(self) -> float | None:
+        return self.get_used_margin()
+
+    def get_total(self) -> float | None:
+        return self.get_margin()
 
 
 class AliceBlueAccountData(AccountData):

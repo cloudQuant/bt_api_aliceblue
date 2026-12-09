@@ -176,7 +176,8 @@ def validate_environment_url(
 
     if environment in {"paper", "sandbox"} and is_live_aliceblue_host(host):
         raise ContractError(
-            f"[ALICEBLUE] Environment {environment!r} is forbidden from targeting live host {host!r}"
+            f"[ALICEBLUE] Environment {environment!r} is forbidden from targeting "
+            f"live host {host!r}"
         )
     if environment == "sandbox" and host in _PAPER_SENTINEL_HOSTS:
         raise ContractError(
@@ -191,7 +192,8 @@ def validate_environment_url(
             )
         if "uat" in host or "sandbox" in host or host.endswith(".example"):
             raise ContractError(
-                f"[ALICEBLUE] Environment 'live' is forbidden from targeting sandbox/UAT host {host!r}"
+                f"[ALICEBLUE] Environment 'live' is forbidden from targeting "
+                f"sandbox/UAT host {host!r}"
             )
     return cleaned
 
@@ -242,9 +244,7 @@ def resolve_endpoint_profile(
         rest_url = validate_environment_url(environment, rest_url, label="rest_base_url")
 
     if custom_ws_url is not None and custom_ws_url.strip():
-        market_ws_url = validate_environment_url(
-            environment, custom_ws_url, label="custom_ws_url"
-        )
+        market_ws_url = validate_environment_url(environment, custom_ws_url, label="custom_ws_url")
     else:
         market_ws_url = validate_environment_url(environment, market_ws_url, label="market_ws_url")
 

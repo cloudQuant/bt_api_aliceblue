@@ -1,0 +1,16 @@
+{
+  "status": "Ok",
+  "message": "Success",
+  "result": [
+    {
+      "status": "Success",
+      "message": "Success",
+      "totalCashAvailable": "245000.50",
+      "preOrderMargin": "0.0",
+      "postOrderMargin": "284.13",
+      "currentOrderMargin": "284.13",
+      "rmsValidationCheck": "Ok",
+      "fundShort": "0.00"
+    }
+  ]
+}

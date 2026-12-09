@@ -100,7 +100,9 @@ class AliceBluePositionData(PositionData):
         exch = str(row.get("exchange") or "").strip().upper()
         inst_id = row.get("instrumentId")
         self.position_symbol_name = (
-            f"{exch}:{inst_id}" if (exch and inst_id not in (None, "", 0, "0")) else self.symbol_name
+            f"{exch}:{inst_id}"
+            if (exch and inst_id not in (None, "", 0, "0"))
+            else self.symbol_name
         )
         self.margin_type = str(row.get("product") or "").strip().upper() or None
 

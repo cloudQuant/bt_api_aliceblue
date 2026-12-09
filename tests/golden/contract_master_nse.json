@@ -1,0 +1,30 @@
+{
+  "NSE": [
+    {
+      "exch": "NSE",
+      "exchange_segment": "nse_cm",
+      "symbol": "ACC",
+      "token": "22",
+      "instrument_type": "EQ",
+      "option_type": "XX",
+      "strike_price": "-1",
+      "formatted_ins_name": "ACC-EQ",
+      "trading_symbol": "ACC-EQ",
+      "lot_size": "1",
+      "tick_size": "0.05"
+    },
+    {
+      "exch": "NSE",
+      "exchange_segment": "nse_cm",
+      "symbol": "TCS",
+      "token": "11536",
+      "instrument_type": "EQ",
+      "option_type": "XX",
+      "strike_price": "-1",
+      "formatted_ins_name": "TCS-EQ",
+      "trading_symbol": "TCS-EQ",
+      "lot_size": "1",
+      "tick_size": "0.05"
+    }
+  ]
+}

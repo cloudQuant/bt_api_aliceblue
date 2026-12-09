@@ -1,0 +1,34 @@
+{
+  "status": "Ok",
+  "message": "Success",
+  "result": [
+    {
+      "instrumentId": "14366",
+      "tradingSymbol": "IDEA-EQ",
+      "formattedInstrumentName": "IDEA-EQ",
+      "exchange": "NSE",
+      "product": "CNC",
+      "netQuantity": 100,
+      "netAveragePrice": 7.69,
+      "overnightQuantity": 40,
+      "overnightPrice": 7.5,
+      "buyQuantity": 100,
+      "sellQuantity": 0,
+      "daySellQuantity": 0,
+      "dayBuyQuantity": 60,
+      "dayBuyPrice": 7.69,
+      "daySellPrice": 0.0,
+      "multiplier": 1,
+      "lotsize": 1,
+      "ticksize": 0.01,
+      "previousDayClose": 7.45,
+      "realizedPnl": 12.5,
+      "ltp": 8.12,
+      "buyPrice": 8.11,
+      "sellPrice": 8.12,
+      "dayBuyValue": 461.4,
+      "daySellValue": 0.0,
+      "validity": "DAY"
+    }
+  ]
+}

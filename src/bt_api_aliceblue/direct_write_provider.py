@@ -198,9 +198,7 @@ def project_aliceblue_order_snapshot(
     exch = str(row.get("exchange") or row.get("exch") or "").strip().upper()
     inst_id = row.get("instrumentId") or row.get("token")
     raw_sym = (
-        f"{exch}:{inst_id}"
-        if (exch and inst_id not in (None, "", 0, "0"))
-        else symbol_fallback
+        f"{exch}:{inst_id}" if (exch and inst_id not in (None, "", 0, "0")) else symbol_fallback
     )
     try:
         canon_sym = codec.to_canonical_symbol(raw_sym)
@@ -218,9 +216,11 @@ def project_aliceblue_order_snapshot(
     tag_val = _clean_id(row.get("orderTag")) or _clean_id(row.get("remarks"))
     eff_coid = client_order_id or tag_val
 
-    side_raw = str(
-        row.get("transactionType") or row.get("transType") or row.get("trantype") or ""
-    ).strip().upper()
+    side_raw = (
+        str(row.get("transactionType") or row.get("transType") or row.get("trantype") or "")
+        .strip()
+        .upper()
+    )
     if side_raw in {"SELL", "S"}:
         side = OrderSide.SELL
     elif side_raw in {"BUY", "B"}:
@@ -312,9 +312,9 @@ def project_aliceblue_order_snapshot(
     if row.get("tradingSymbol") or row.get("tsym"):
         extensions["trading_symbol"] = str(row.get("tradingSymbol") or row.get("tsym")).strip()
     if row.get("product") or row.get("prd") or row.get("pcode"):
-        extensions["product"] = str(
-            row.get("product") or row.get("prd") or row.get("pcode")
-        ).strip().upper()
+        extensions["product"] = (
+            str(row.get("product") or row.get("prd") or row.get("pcode")).strip().upper()
+        )
     if row.get("orderComplexity"):
         extensions["order_complexity"] = str(row["orderComplexity"]).strip().upper()
     if row.get("validity") or row.get("ret"):
@@ -631,7 +631,7 @@ class AliceBlueDirectWriteProvider:
             )
         if not self._feed.has_credentials():
             raise WriteAdmissionDeniedError(
-                f"[{self.route}] Missing or expired Aliceblue user_session (EC087) for {operation!r}"
+                f"[{self.route}] Missing/expired Aliceblue user_session (EC087) for {operation!r}"
             )
         if operation in {"cancel_all", "cancel_all_orders"}:
             raise CapabilityNotSupportedError(
@@ -642,7 +642,7 @@ class AliceBlueDirectWriteProvider:
                 raise ContractError(f"[{self.route}] place_order requires OrderRequest")
             if request.time_in_force == TimeInForce.FOK:
                 raise CapabilityNotSupportedError(
-                    "[ALICEBLUE___STK] Official Aliceblue validity supports 'DAY' and 'IOC' only (EC932)"
+                    "[ALICEBLUE___STK] Aliceblue validity supports 'DAY' and 'IOC' only (EC932)"
                 )
             return
         if operation == "cancel_order":
@@ -758,7 +758,9 @@ class AliceBlueDirectWriteProvider:
             )
             tag_str = derive_aliceblue_order_tag(coid, explicit_tag=explicit_tag)
         except ContractError as exc:
-            err_code = "EC954" if "EC954" in str(exc) else ("EC948" if "EC948" in str(exc) else "EC984")
+            err_code = (
+                "EC954" if "EC954" in str(exc) else ("EC948" if "EC948" in str(exc) else "EC984")
+            )
             return self._reject(grant, native_id, err_code, exc)
 
         px_err = self._validate_price_against_spec(request.price, request.stop_price, spec)
@@ -936,9 +938,7 @@ class AliceBlueDirectWriteProvider:
             request.new_quantity
             if request.new_quantity is not None
             else (
-                prior.quantity
-                if prior is not None
-                else to_decimal(remote_row.get("quantity"), "0")
+                prior.quantity if prior is not None else to_decimal(remote_row.get("quantity"), "0")
             )
         )
         if eff_qty <= Decimal("0") or eff_qty != eff_qty.to_integral_value():
@@ -974,11 +974,15 @@ class AliceBlueDirectWriteProvider:
         if px_err is not None:
             return self._reject(grant, native_id, px_err[0], px_err[1])
 
-        otype = str(
-            ext.get("order_type")
-            or remote_row.get("orderType")
-            or (prior.order_type.value if prior is not None else "LIMIT")
-        ).strip().upper()
+        otype = (
+            str(
+                ext.get("order_type")
+                or remote_row.get("orderType")
+                or (prior.order_type.value if prior is not None else "LIMIT")
+            )
+            .strip()
+            .upper()
+        )
         if otype == "STOP_LIMIT":
             otype = "SL"
         elif otype == "STOP_MARKET":
@@ -986,12 +990,16 @@ class AliceBlueDirectWriteProvider:
         elif otype not in {"LIMIT", "MARKET", "SL", "SLM"}:
             otype = "LIMIT"
 
-        validity = str(
-            ext.get("validity")
-            or remote_row.get("validity")
-            or (prior.venue_extensions.get("validity") if prior is not None else "")
-            or "DAY"
-        ).strip().upper()
+        validity = (
+            str(
+                ext.get("validity")
+                or remote_row.get("validity")
+                or (prior.venue_extensions.get("validity") if prior is not None else "")
+                or "DAY"
+            )
+            .strip()
+            .upper()
+        )
         if validity not in {"DAY", "IOC"}:
             validity = "DAY"
 

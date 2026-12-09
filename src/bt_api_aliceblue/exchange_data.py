@@ -100,7 +100,7 @@ __all__ = [
 
 
 class AliceBlueExchangeData(ExchangeData):
-    """Official Aliceblue ANT A3 exchange metadata with strict `paper`/`sandbox`/`live` separation."""
+    """Official Aliceblue ANT A3 metadata with strict `paper`/`sandbox`/`live` separation."""
 
     def __init__(
         self,

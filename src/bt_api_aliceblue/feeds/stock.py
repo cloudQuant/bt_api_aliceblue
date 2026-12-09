@@ -78,7 +78,7 @@ _VALID_PRODUCTS: frozenset[str] = frozenset(
 _VALID_ORDER_TYPES: frozenset[str] = frozenset({"LIMIT", "MARKET", "SL", "SLM"})
 _VALID_VALIDITIES: frozenset[str] = frozenset({"DAY", "IOC", "GTT"})
 _VALID_COMPLEXITIES: frozenset[str] = frozenset({"REGULAR", "AMO", "CO", "BO"})
-# Official Market Data & Historical Data pages: "Right now, only NSE, NFO, CDS, and MCX are supported"
+# Official Market/Historical Data pages: only NSE, NFO, CDS, MCX, and NSE::index are supported
 _SUPPORTED_CHART_EXCHANGES: frozenset[str] = frozenset({"NSE", "NFO", "CDS", "MCX", "INDICES"})
 _VALID_OPTION_EXCHANGES: frozenset[str] = frozenset({"nse_fo", "bse_fo", "mcx_fo"})
 
@@ -312,7 +312,7 @@ class AliceBlueRequestDataStock(AliceBlueRequestData):
         if exch not in _SUPPORTED_CHART_EXCHANGES:
             raise CapabilityNotSupportedError(
                 f"[ALICEBLUE___STK] Official Aliceblue Historical Data API supports only "
-                f"{sorted(_SUPPORTED_CHART_EXCHANGES)}, got {exch!r} (BSE/BFO/BCD not yet supported)"
+                f"{sorted(_SUPPORTED_CHART_EXCHANGES)}, got {exch!r} (BSE/BFO/BCD unsupported)"
             )
         try:
             resolution = normalize_chart_resolution(timeframe)
@@ -413,7 +413,7 @@ class AliceBlueRequestDataStock(AliceBlueRequestData):
         )
 
     def get_contract_master_json(self, exchange: str = "NSE") -> RequestData:
-        """Call official Contract Master JSON endpoint (`GET /restpy/contract_master?exch=<EXCH>`)."""
+        """Call Contract Master JSON endpoint (`GET /restpy/contract_master?exch=<EXCH>`)."""
         exch = normalize_aliceblue_exchange(exchange)
         return self.request(
             "get_contract_master_json",
@@ -426,7 +426,7 @@ class AliceBlueRequestDataStock(AliceBlueRequestData):
         )
 
     def get_contract_master_csv(self, exchange: str = "NSE") -> str:
-        """Download official Contract Master CSV (`GET /restpy/static/contract_master/<EXCH>.csv`)."""
+        """Download Contract Master CSV (`GET /restpy/static/contract_master/<EXCH>.csv`)."""
         exch = normalize_aliceblue_exchange(exchange)
         return self.request_contract_master_csv(exch)
 
@@ -460,17 +460,13 @@ class AliceBlueRequestDataStock(AliceBlueRequestData):
         exch, inst_id = parse_aliceblue_symbol(symbol)
         canon = f"{exch}:{inst_id}"
 
-        tx_type = validate_no_control_chars(
-            str(side).strip().upper(), field_name="transactionType"
-        )
+        tx_type = validate_no_control_chars(str(side).strip().upper(), field_name="transactionType")
         if tx_type not in {"BUY", "SELL"}:
             raise ContractError(
                 f"[ALICEBLUE] transactionType must be 'BUY' or 'SELL' (EC929), got {side!r}"
             )
 
-        otype = validate_no_control_chars(
-            str(order_type).strip().upper(), field_name="orderType"
-        )
+        otype = validate_no_control_chars(str(order_type).strip().upper(), field_name="orderType")
         if otype in {"STOP_LIMIT", "STOPLOSS"}:
             otype = "SL"
         elif otype in {"STOP_MARKET", "SL-M"}:
@@ -501,7 +497,9 @@ class AliceBlueRequestDataStock(AliceBlueRequestData):
 
         val = validate_no_control_chars(str(validity).strip().upper(), field_name="validity")
         if val not in {"DAY", "IOC"}:
-            raise ContractError(f"[ALICEBLUE] validity must be 'DAY' or 'IOC' (EC932), got {validity!r}")
+            raise ContractError(
+                f"[ALICEBLUE] validity must be 'DAY' or 'IOC' (EC932), got {validity!r}"
+            )
         if comp == "AMO" and val == "IOC":
             raise ContractError("[ALICEBLUE] validity 'IOC' is not allowed for AMO orders (EC996)")
 
@@ -1050,7 +1048,9 @@ class AliceBlueRequestDataStock(AliceBlueRequestData):
     # ------------------------------------------------------------------
     def get_holdings(self, product: str = "CNC") -> RequestData:
         """Call official `GET /open-api/od/v1/holdings/CNC` or `/MTF`."""
-        prod = validate_no_control_chars(str(product or "CNC").strip().upper(), field_name="product")
+        prod = validate_no_control_chars(
+            str(product or "CNC").strip().upper(), field_name="product"
+        )
         if prod not in {"CNC", "MTF"}:
             raise ContractError("[ALICEBLUE] holdings product must be 'CNC' or 'MTF'")
         key = "get_holdings_cnc" if prod == "CNC" else "get_holdings_mtf"
@@ -1181,7 +1181,9 @@ class AliceBlueRequestDataStock(AliceBlueRequestData):
             raise ContractError(
                 f"[ALICEBLUE] Option chain exch must be one of {sorted(_VALID_OPTION_EXCHANGES)}"
             )
-        return self.request("get_option_underlyings", body={"exch": clean_exch}, operation_kind="read")
+        return self.request(
+            "get_option_underlyings", body={"exch": clean_exch}, operation_kind="read"
+        )
 
     def get_option_expiries(self, underlying: str, *, exch: str = "nse_fo") -> RequestData:
         """Call official `POST /obrest/optionChain/getUnderlyingExp`."""
@@ -1190,7 +1192,9 @@ class AliceBlueRequestDataStock(AliceBlueRequestData):
             raise ContractError(
                 f"[ALICEBLUE] Option chain exch must be one of {sorted(_VALID_OPTION_EXCHANGES)}"
             )
-        und = validate_no_control_chars(str(underlying or "").strip().upper(), field_name="underlying")
+        und = validate_no_control_chars(
+            str(underlying or "").strip().upper(), field_name="underlying"
+        )
         if not und:
             raise ContractError("[ALICEBLUE] underlying must not be empty")
         return self.request(
@@ -1214,7 +1218,9 @@ class AliceBlueRequestDataStock(AliceBlueRequestData):
                 f"[ALICEBLUE] Option chain exch must be one of {sorted(_VALID_OPTION_EXCHANGES)}"
             )
         if int(interval) not in {5, 10, 15, 20, 25}:
-            raise ContractError("[ALICEBLUE] Option chain interval must be one of {5, 10, 15, 20, 25}")
+            raise ContractError(
+                "[ALICEBLUE] Option chain interval must be one of {5, 10, 15, 20, 25}"
+            )
         body = {
             "underlying": validate_no_control_chars(
                 str(underlying or "").strip().upper(), field_name="underlying"

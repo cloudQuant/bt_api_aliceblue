@@ -219,9 +219,7 @@ class AliceBlueRequestData(Feed, RestFeedMixin):
                 datetime.now(UTC) if has_usable_aliceblue_session(binding) else None
             )
             self._rate_limiter = (
-                rate_limiter
-                if rate_limiter is not None
-                else build_default_aliceblue_rate_limiter()
+                rate_limiter if rate_limiter is not None else build_default_aliceblue_rate_limiter()
             )
             self._sync_transport = sync_transport
             self._async_transport = async_transport
@@ -295,7 +293,9 @@ class AliceBlueRequestData(Feed, RestFeedMixin):
 
     @property
     def device_id(self) -> str:
-        raw = str(self._credential_binding.public_metadata.get("device_id") or "bt_api_aliceblue").strip()
+        raw = str(
+            self._credential_binding.public_metadata.get("device_id") or "bt_api_aliceblue"
+        ).strip()
         return validate_no_control_chars(raw[:98], field_name="deviceId")
 
     def has_credentials(self) -> bool:
@@ -480,7 +480,7 @@ class AliceBlueRequestData(Feed, RestFeedMixin):
         return RequestData(raw_resp, merged_extra, normalize_func=normalize_func)
 
     def request_contract_master_csv(self, exchange: str) -> str:
-        """Download official Contract Master CSV (`GET /restpy/static/contract_master/<EXCH>.csv`)."""
+        """Download Contract Master CSV (`GET /restpy/static/contract_master/<EXCH>.csv`)."""
         if self._is_closed:
             raise ContractError("[ALICEBLUE] AliceBlueRequestData is already closed")
         clean_exch = validate_no_control_chars(
@@ -511,9 +511,7 @@ class AliceBlueRequestData(Feed, RestFeedMixin):
         return build_sso_login_url(
             self._credential_binding.api_key,
             environment=self._environment,
-            custom_rest_url=(
-                self._profile.rest_base_url if self._environment != "live" else None
-            ),
+            custom_rest_url=(self._profile.rest_base_url if self._environment != "live" else None),
         )
 
     def bind_sso_redirect(self, redirect_url: str) -> tuple[str, str]:
@@ -564,7 +562,7 @@ class AliceBlueRequestData(Feed, RestFeedMixin):
         auth_code: str | None = None,
         api_secret: str | None = None,
     ) -> RequestData:
-        """Exchange `SHA-256(userId + authCode + apiSecret)` via `POST /open-api/od/v1/vendor/getUserDetails`."""
+        """Exchange `SHA-256(userId+authCode+apiSecret)` via `vendor/getUserDetails`."""
         uid = user_id or self.user_id
         acode = auth_code or str(self._credential_binding.extra_secrets.get("auth_code") or "")
         sec = api_secret or (self._credential_binding.api_secret or "")
@@ -593,9 +591,7 @@ class AliceBlueRequestData(Feed, RestFeedMixin):
 
     def invalidate_ws_session(self, *, user_id: str | None = None) -> RequestData:
         """Call official `POST /open-api/od/v1/profile/invalidateWsSess`."""
-        uid = validate_no_control_chars(
-            str(user_id or self.user_id).strip(), field_name="userId"
-        )
+        uid = validate_no_control_chars(str(user_id or self.user_id).strip(), field_name="userId")
         if not uid:
             raise ContractError("[ALICEBLUE] userId is required for invalidateWsSess")
         return self.request(
@@ -606,9 +602,7 @@ class AliceBlueRequestData(Feed, RestFeedMixin):
 
     def create_ws_session(self, *, user_id: str | None = None) -> RequestData:
         """Call official `POST /open-api/od/v1/profile/createWsSess`."""
-        uid = validate_no_control_chars(
-            str(user_id or self.user_id).strip(), field_name="userId"
-        )
+        uid = validate_no_control_chars(str(user_id or self.user_id).strip(), field_name="userId")
         if not uid:
             raise ContractError("[ALICEBLUE] userId is required for createWsSess")
         return self.request(

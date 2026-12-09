@@ -220,7 +220,7 @@ class AliceBlueTickerData(TickerData):
         return self.vol_24h
 
     def extract_decimals_inr(self) -> dict[str, Decimal | None]:
-        """Extract exact `Decimal` INR prices/sizes directly from raw payload without float drift."""
+        """Extract exact `Decimal` INR prices/sizes from raw payload without float drift."""
         if not self.has_been_init_data:
             self.init_data()
         row = extract_aliceblue_ticker_row(self.ticker_data, target_token=self._target_token)

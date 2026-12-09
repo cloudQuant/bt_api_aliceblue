@@ -65,7 +65,7 @@ __all__ = [
 
 
 def normalize_aliceblue_exchange(raw_exchange: str) -> str:
-    """Normalize Aliceblue exchange segment code (`'NSEEQ'` -> `'NSE'`, `'NSE::index'` -> `'INDICES'`)."""
+    """Normalize Aliceblue exchange code (`'NSEEQ'` -> `'NSE'`, `'NSE::index'` -> `'INDICES'`)."""
     validate_no_control_chars(str(raw_exchange or ""), field_name="exchange")
     cleaned = str(raw_exchange or "").strip().upper()
     cleaned = _EXCHANGE_ALIASES.get(cleaned, cleaned)

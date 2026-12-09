@@ -1,0 +1,27 @@
+{
+  "status": "Ok",
+  "message": "Success",
+  "result": [
+    {
+      "clientId": "912444",
+      "placedBy": "912444",
+      "brokerOrderId": "250526000005634",
+      "exchangeOrderId": "1100000067912030",
+      "exchangeTradeId": "207745115",
+      "formattedInstrumentName": "IDEA",
+      "tradingSymbol": "IDEA-EQ",
+      "instrumentId": "14366",
+      "exchange": "NSE",
+      "transactionType": "BUY",
+      "product": "LONGTERM",
+      "orderComplexity": "REGULAR",
+      "orderType": "LIMIT",
+      "validity": "DAY",
+      "tradedPrice": 6.95,
+      "filledQuantity": 10,
+      "orderTime": "2026-05-26 14:27:43",
+      "fillTimestamp": "2026-05-26 14:27:43",
+      "orderTag": "bt-alpha-01"
+    }
+  ]
+}

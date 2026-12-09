@@ -1,0 +1,455 @@
+"""Tests for `AliceBlueLiveRouteDriver`, all 6 `typed_ports`, and `BtApi` L2 discovery."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from decimal import Decimal
+from typing import Any
+
+import pytest
+from bt_api_base.contracts.errors import CapabilityNotSupportedError, ContractError
+from bt_api_base.contracts.models import (
+    AmendOrderRequest,
+    CancelOrderRequest,
+    OrderBookSnapshot,
+    OrderLifecycleStatus,
+    OrderRequest,
+    OrderSide,
+    OrderSnapshot,
+    OrderType,
+    TickerSnapshot,
+)
+from bt_api_base.contracts.write_safety import WriteAdmissionGrant, WriteStatus
+
+from bt_api_aliceblue.feeds.stock import AliceBlueRequestDataStock
+from bt_api_aliceblue.live_route_driver import AliceBlueLiveRouteDriver
+from bt_api_aliceblue.manifest import build_manifest
+from bt_api_aliceblue.symbol_codec import build_default_aliceblue_specs
+from bt_api_aliceblue.typed_ports import (
+    create_aliceblue_account_session_port,
+    create_aliceblue_identity_assurance_port,
+    create_aliceblue_market_session_port,
+    create_aliceblue_order_position_evidence_port,
+    create_aliceblue_stream_port,
+    create_aliceblue_symbol_codec,
+)
+from tests.conftest import (
+    DEMO_USER_ID,
+    DEMO_USER_SESSION,
+    SANDBOX_TEST_BASE_URL,
+    build_aliceblue_mock_transport,
+    load_golden,
+)
+
+
+@dataclass
+class _StubRouteConfig:
+    account_id: str = DEMO_USER_ID
+    environment: str = "paper"
+    write_enabled: bool = True
+    options: dict[str, str] = field(default_factory=dict)
+
+
+def _issue_driver_grant(
+    driver: AliceBlueLiveRouteDriver,
+    *,
+    intent_id: str,
+    client_order_id: str,
+) -> WriteAdmissionGrant:
+    native_id = driver.reserve_native_identity(
+        account_id=DEMO_USER_ID,
+        client_order_id=client_order_id,
+    )
+    return WriteAdmissionGrant(
+        intent_id=intent_id,
+        route=driver.descriptor.route_key,
+        session_generation=driver.current_session_generation(),
+        native_identity=native_id,
+    )
+
+
+def test_remote_sandbox_driver_11_plus_methods_and_ws_depth_ingestion() -> None:
+    manifest = build_manifest()
+    desc = manifest.routes["ALICEBLUE___STK"]
+    feed = AliceBlueRequestDataStock(
+        environment="sandbox",
+        custom_rest_url=SANDBOX_TEST_BASE_URL,
+        user_id=DEMO_USER_ID,
+        user_session=DEMO_USER_SESSION,
+        transport=build_aliceblue_mock_transport(),
+    )
+    events: list[object] = []
+
+    def _sink(**kwargs: Any) -> None:
+        events.append(kwargs["payload"])
+
+    cfg = _StubRouteConfig(
+        environment="sandbox",
+        write_enabled=True,
+        options={"execution_backend": "venue_sandbox"},
+    )
+    with AliceBlueLiveRouteDriver(
+        manifest=manifest,
+        descriptor=desc,
+        route_config=cfg,
+        event_sink=_sink,
+        feed=feed,
+    ) as driver:
+        assert driver.active_backend == "venue_sandbox"
+        assert driver.canonical_symbol("NSEEQ:22") == "NSE:22"
+        assert driver.canonical_symbol("NSE|22") == "NSE:22"
+        assert driver.native_symbol("NSE:22") == "NSE:22"
+        assert driver.subscribe_symbols_batch(["NSE:22", "NSE:11536"]) == ("NSE:22", "NSE:11536")
+
+        # 1. get_instrument_spec (refreshed from contract_master_nse.json)
+        spec = driver.get_instrument_spec("NSE:22", force_refresh=True)
+        assert spec.tick_size == Decimal("0.05")
+        assert spec.lot_size == Decimal("1")
+
+        # 2. get_ticker
+        tk = driver.get_ticker("NSE:22")
+        assert tk.last_price == Decimal("1350.9")
+
+        # 3. get_orderbook: fails closed before WS depth, succeeds after NorenWS dk/df ingestion
+        with pytest.raises(CapabilityNotSupportedError, match="no REST 5-level"):
+            driver.get_orderbook("NFO:54957")
+
+        ws_frames = load_golden("ws_frames.json")
+        ingested_book = driver.ingest_noren_ws_frame(ws_frames["noren_depth_ack"])
+        assert isinstance(ingested_book, OrderBookSnapshot)
+        assert len(ingested_book.bids) == 5
+        assert ingested_book.asks[0] == (Decimal("76.45"), Decimal("650"))
+
+        # Incremental NorenWS `df` delta updates top ask level while preserving levels 2..5
+        updated_book = driver.ingest_noren_ws_frame(ws_frames["noren_depth_delta"])
+        assert isinstance(updated_book, OrderBookSnapshot)
+        assert updated_book.asks[0] == (Decimal("76.40"), Decimal("500"))
+        assert updated_book.asks[1] == (Decimal("76.50"), Decimal("1400"))
+        book_via_driver = driver.get_orderbook("NFO:54957", depth=3)
+        assert len(book_via_driver.bids) == 3
+
+        # 4. get_bars
+        bars = driver.get_bars("NSE:212", "1m", limit=10)
+        assert len(bars) == 3
+        assert bars[-1].close == Decimal("23731.5")
+
+        # 5. fetch_balances & 6. get_account_summary
+        balances = driver.fetch_balances(DEMO_USER_ID)
+        assert len(balances) == 1
+        assert balances[0].currency == "INR"
+        assert balances[0].available == Decimal("245000.5")
+        assert balances[0].locked == Decimal("29999.5")
+        summary = driver.get_account_summary(DEMO_USER_ID)
+        assert summary.equity == Decimal("275000.0")
+
+        # 7. fetch_positions & fetch_holdings
+        positions = driver.fetch_positions(DEMO_USER_ID)
+        assert len(positions) == 1
+        assert positions[0].symbol == "NSE:14366"
+        assert positions[0].quantity == Decimal("100")
+
+        holdings = driver.fetch_holdings(DEMO_USER_ID, product="CNC")
+        assert len(holdings) == 1
+        assert holdings[0].quantity == Decimal("36")
+        assert holdings[0].venue_extensions["holding_type"] == "DEMAT_HOLDING"
+
+        # 8. fetch_open_orders (filters out REJECTED row, keeps OPEN row)
+        open_orders = driver.fetch_open_orders(DEMO_USER_ID)
+        assert len(open_orders) == 1
+        assert open_orders[0].order_id == "26081900044170"
+        assert open_orders[0].status == OrderLifecycleStatus.OPEN
+
+        # 9. fetch_fills with cursor pagination
+        fills, next_cursor = driver.fetch_fills(DEMO_USER_ID)
+        assert len(fills) == 1
+        assert fills[0].fill_id == "207745115"
+        assert next_cursor is not None
+        empty_fills, _ = driver.fetch_fills(DEMO_USER_ID, cursor=next_cursor)
+        assert empty_fills == ()
+
+        # 10. get_order
+        ord_snap = driver.get_order(DEMO_USER_ID, "NSE:22", order_id="26081900044170")
+        assert ord_snap is not None
+        assert ord_snap.order_id == "26081900044170"
+
+        # 11. send_single_write & 12. export_hot_state & 13. raw_target
+        grant = _issue_driver_grant(driver, intent_id="drv-i-1", client_order_id="drv-coid-1")
+        place_out = driver.send_single_write(
+            grant,
+            "place_order",
+            OrderRequest(
+                symbol="NSE:22",
+                side=OrderSide.BUY,
+                order_type=OrderType.LIMIT,
+                quantity=Decimal("10"),
+                quantity_unit="shares",
+                price=Decimal("1350.00"),
+                client_order_id="drv-coid-1",
+            ),
+        )
+        assert place_out.status == WriteStatus.SENT
+        assert place_out.order is not None
+        assert place_out.order.status == OrderLifecycleStatus.SUBMITTED
+
+        hot = driver.export_hot_state()
+        assert hot["environment"] == "sandbox"
+        assert hot["execution_backend"] == "venue_sandbox"
+        assert driver.raw_target() is feed
+        assert len(events) >= 2
+
+
+def test_empty_account_ec916_ec920_ec926_and_live_write_guard() -> None:
+    manifest = build_manifest()
+    desc = manifest.routes["ALICEBLUE___STK"]
+    errors = load_golden("errors.json")
+
+    # Live mode with write_enabled=True on real transport requires allow_production_write='true'
+    with pytest.raises(ContractError, match="allow_production_write"):
+        AliceBlueLiveRouteDriver(
+            manifest=manifest,
+            descriptor=desc,
+            route_config=_StubRouteConfig(
+                environment="live",
+                write_enabled=True,
+                options={},
+            ),
+        )
+
+    # Empty account codes EC916 / EC920 / EC926 return empty tuples cleanly
+    empty_feed = AliceBlueRequestDataStock(
+        environment="sandbox",
+        custom_rest_url=SANDBOX_TEST_BASE_URL,
+        user_id=DEMO_USER_ID,
+        user_session=DEMO_USER_SESSION,
+        transport=build_aliceblue_mock_transport(
+            overrides={
+                "/open-api/od/v1/orders/book": errors["empty_orders"],
+                "/open-api/od/v1/positions": errors["empty_positions"],
+                "/open-api/od/v1/orders/trades": {
+                    "status": "Not_ok",
+                    "errorCode": "EC926",
+                    "message": "No trades found for this user.",
+                },
+            }
+        ),
+    )
+    with AliceBlueLiveRouteDriver(
+        manifest=manifest,
+        descriptor=desc,
+        route_config=_StubRouteConfig(environment="sandbox"),
+        feed=empty_feed,
+    ) as driver:
+        assert driver.fetch_open_orders(DEMO_USER_ID) == ()
+        assert driver.fetch_positions(DEMO_USER_ID) == ()
+        fills, _cur = driver.fetch_fills(DEMO_USER_ID)
+        assert fills == ()
+
+
+def test_local_paper_ledger_simulated_isolation_and_resting_order_crossing() -> None:
+    manifest = build_manifest()
+    desc = manifest.routes["ALICEBLUE___STK"]
+    cfg = _StubRouteConfig(
+        environment="paper",
+        write_enabled=True,
+        options={"initial_equity_inr": "500000"},
+    )
+    with AliceBlueLiveRouteDriver(
+        manifest=manifest,
+        descriptor=desc,
+        route_config=cfg,
+    ) as driver:
+        assert driver.active_backend == "local_paper"
+        summary = driver.get_account_summary(DEMO_USER_ID)
+        assert summary.venue_extensions["simulated"] is True
+        assert summary.equity == Decimal("500000")
+
+        driver.seed_ticker(
+            TickerSnapshot(
+                route="ALICEBLUE___STK",
+                symbol="NSE:22",
+                last_price=Decimal("1350.00"),
+                bid_price=Decimal("1349.95"),
+                ask_price=Decimal("1350.05"),
+                observed_at_utc=datetime.now(UTC),
+            )
+        )
+
+        # Place resting non-marketable BUY limit order -> MUST stay OPEN (never auto-filled!)
+        g1 = _issue_driver_grant(driver, intent_id="p-1", client_order_id="p-coid-1")
+        out1 = driver.send_single_write(
+            g1,
+            "place_order",
+            OrderRequest(
+                symbol="NSE:22",
+                side=OrderSide.BUY,
+                order_type=OrderType.LIMIT,
+                quantity=Decimal("10"),
+                quantity_unit="shares",
+                price=Decimal("1340.00"),
+                client_order_id="p-coid-1",
+            ),
+        )
+        assert out1.status == WriteStatus.SENT
+        assert out1.order is not None
+        assert out1.order.status == OrderLifecycleStatus.OPEN
+        assert out1.order.filled_quantity == Decimal("0")
+        assert out1.order.venue_extensions["simulated"] is True
+        assert driver.fetch_balances(DEMO_USER_ID)[0].locked == Decimal("13400.00")
+
+        # Amend resting paper order price up to 1345.00 -> still OPEN
+        g2 = _issue_driver_grant(driver, intent_id="p-2", client_order_id="p-coid-2")
+        out2 = driver.send_single_write(
+            g2,
+            "amend_order",
+            AmendOrderRequest(
+                symbol="NSE:22",
+                client_order_id="p-coid-1",
+                new_price=Decimal("1345.00"),
+            ),
+        )
+        assert out2.status == WriteStatus.SENT
+        assert out2.order is not None
+        assert out2.order.status == OrderLifecycleStatus.OPEN
+        assert driver.fetch_balances(DEMO_USER_ID)[0].locked == Decimal("13450.00")
+
+        # Cross market down to ask=1344.00 -> triggers deterministic fill!
+        driver.seed_ticker(
+            TickerSnapshot(
+                route="ALICEBLUE___STK",
+                symbol="NSE:22",
+                last_price=Decimal("1344.00"),
+                bid_price=Decimal("1343.95"),
+                ask_price=Decimal("1344.00"),
+                observed_at_utc=datetime.now(UTC),
+            )
+        )
+        filled_ord = driver.get_order(DEMO_USER_ID, "NSE:22", client_order_id="p-coid-1")
+        assert filled_ord is not None
+        assert filled_ord.status == OrderLifecycleStatus.FILLED
+        assert filled_ord.filled_quantity == Decimal("10")
+        assert driver.fetch_positions(DEMO_USER_ID)[0].quantity == Decimal("10")
+        fills, _ = driver.fetch_fills(DEMO_USER_ID)
+        assert len(fills) == 1
+
+        # Place and cancel a second resting order
+        g3 = _issue_driver_grant(driver, intent_id="p-3", client_order_id="p-coid-3")
+        driver.send_single_write(
+            g3,
+            "place_order",
+            OrderRequest(
+                symbol="NSE:22",
+                side=OrderSide.BUY,
+                order_type=OrderType.LIMIT,
+                quantity=Decimal("5"),
+                quantity_unit="shares",
+                price=Decimal("1300.00"),
+                client_order_id="p-coid-3",
+            ),
+        )
+        g4 = _issue_driver_grant(driver, intent_id="p-4", client_order_id="p-coid-4")
+        can_out = driver.send_single_write(
+            g4,
+            "cancel_order",
+            CancelOrderRequest(
+                symbol="NSE:22",
+                client_order_id="p-coid-3",
+            ),
+        )
+        assert can_out.order is not None
+        assert can_out.order.status == OrderLifecycleStatus.CANCELED
+
+
+def test_all_six_typed_ports_and_ws_stream_adapter() -> None:
+    codec = create_aliceblue_symbol_codec()
+    assert codec.to_canonical_symbol("NSEEQ:22") == "NSE:22"
+    assert codec.to_noren_ws_key("NFO:54957") == "NFO|54957"
+    catalog_specs = list(build_default_aliceblue_specs().values())
+    iid = codec.to_instrument_id("ACC", catalog=catalog_specs)
+    assert iid.canonical_symbol == "NSE:22"
+
+    stream = create_aliceblue_stream_port("ALICEBLUE___STK", account_id=DEMO_USER_ID)
+    stream.start()
+    assert stream.is_healthy is True
+    accepted = stream.subscribe(["tick:NFO:54957", "depth:NFO:54957", "orders"])
+    assert accepted == ("tick:NFO:54957", "depth:NFO:54957", "orders")
+    sub_frames = stream.build_noren_subscription_frames()
+    assert {"k": "NFO|54957", "t": "t"} in sub_frames
+    assert {"k": "NFO|54957", "t": "d"} in sub_frames
+    assert stream.build_noren_heartbeat_frame() == {"k": "", "t": "h"}
+    assert stream.build_order_ws_heartbeat_frame(user_id=DEMO_USER_ID) == {
+        "heartbeat": "h",
+        "userId": DEMO_USER_ID,
+    }
+
+    ws_frames = load_golden("ws_frames.json")
+    ev1 = stream.ingest_ws_message(ws_frames["noren_tick_ack"])
+    assert ev1 is not None and isinstance(ev1.payload, TickerSnapshot)
+    ev2 = stream.ingest_ws_message(ws_frames["noren_depth_ack"])
+    assert ev2 is not None and isinstance(ev2.payload, OrderBookSnapshot)
+    ev3 = stream.ingest_ws_message(ws_frames["order_notify_om"])
+    assert ev3 is not None and isinstance(ev3.payload, OrderSnapshot)
+    assert ev3.payload.status == OrderLifecycleStatus.REJECTED
+
+    page = stream.poll_events(after_sequence=0, limit=10)
+    assert len(page.events) == 3
+    stream.stop()
+    assert stream.is_healthy is False
+
+    feed = AliceBlueRequestDataStock(
+        environment="sandbox",
+        custom_rest_url=SANDBOX_TEST_BASE_URL,
+        user_id=DEMO_USER_ID,
+        user_session=DEMO_USER_SESSION,
+        transport=build_aliceblue_mock_transport(),
+    )
+    try:
+        acct_port = create_aliceblue_account_session_port(feed)
+        assert acct_port.verify_once() is True
+        assert acct_port.is_ready() is True
+
+        mkt_port = create_aliceblue_market_session_port(feed, stream=stream)
+        assert mkt_port.is_market_ready() is True
+
+        id_port = create_aliceblue_identity_assurance_port(
+            feed, account_id="ab-acct-1", expected_client_id=DEMO_USER_ID
+        )
+        assert id_port.verify_account_identity("ab-acct-1", "sandbox") is True
+        assert id_port.verify_account_identity("ab-acct-1", "live") is False
+
+        ev_port = create_aliceblue_order_position_evidence_port(feed, account_id="ab-acct-1")
+        assert ev_port.has_authoritative_cut("ab-acct-1") is True
+    finally:
+        feed.disconnect()
+
+
+def test_l2_bt_api_discovery_and_session_integration() -> None:
+    bt_api_py = pytest.importorskip("bt_api_py")
+    cfg_mod = pytest.importorskip("bt_api_py.config")
+    disc_mod = pytest.importorskip("bt_api_py.discovery")
+
+    manifest = build_manifest()
+    catalog = disc_mod.PluginCatalog(manifests=[manifest])
+    rc = cfg_mod.RouteConfig(
+        route="ALICEBLUE___STK",
+        account_id=DEMO_USER_ID,
+        driver_mode="live",
+        environment="paper",
+        write_enabled=True,
+        options={"initial_equity_inr": "300000"},
+    )
+    api = bt_api_py.BtApi(
+        cfg_mod.BtApiConfig(write_enabled=True, routes=(rc,)),
+        catalog=catalog,
+    )
+    try:
+        caps = api.capabilities("ALICEBLUE___STK")
+        assert caps.supports("place_order") is True
+        assert caps.supports("amend_order") is True
+        assert caps.supports("cancel_all") is False
+
+        summary = api.get_account_summary("ALICEBLUE___STK")
+        assert summary.equity == Decimal("300000")
+        assert summary.venue_extensions["simulated"] is True
+    finally:
+        api.close()

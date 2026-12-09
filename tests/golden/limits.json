@@ -1,0 +1,18 @@
+{
+  "status": "Ok",
+  "message": "Success",
+  "result": [
+    {
+      "tradingLimit": 245000.5,
+      "openingCashLimit": 250000.0,
+      "intradayPayin": 10000.0,
+      "collateralMargin": 15000.0,
+      "creditForSell": 0.0,
+      "adhocMargin": 0.0,
+      "utilizedMargin": 29999.5,
+      "blockedForPayout": 0.0,
+      "utilizedSpanMargin": 20000.0,
+      "utilizedExposureMargin": 9999.5
+    }
+  ]
+}

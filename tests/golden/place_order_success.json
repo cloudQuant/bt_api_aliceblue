@@ -1,0 +1,10 @@
+{
+  "status": "Ok",
+  "message": "Success",
+  "result": [
+    {
+      "brokerOrderId": "26081900044170",
+      "requestTime": "10:25:03 19-08-2026"
+    }
+  ]
+}
