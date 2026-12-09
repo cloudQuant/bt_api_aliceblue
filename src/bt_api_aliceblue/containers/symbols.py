@@ -1,0 +1,82 @@
+"""Frozen-safe Aliceblue Contract Master instrument specification container."""
+
+from __future__ import annotations
+
+import time
+from collections.abc import Mapping
+from typing import Any
+
+from bt_api_base.containers.symbols.symbol import SymbolData
+
+from bt_api_aliceblue.containers._helpers import (
+    decode_aliceblue_json,
+    extract_result_rows,
+    opt_decimal_float,
+    snapshot_payload,
+)
+
+__all__ = ["AliceBlueSymbolData"]
+
+
+def _get_ci(row: Mapping[str, Any], *keys: str) -> Any:
+    for k in keys:
+        if k in row and row[k] not in (None, ""):
+            return row[k]
+    lower_map = {str(rk).strip().lower().replace(" ", "_"): rv for rk, rv in row.items()}
+    for k in keys:
+        lk = k.lower().replace(" ", "_")
+        if lk in lower_map and lower_map[lk] not in (None, ""):
+            return lower_map[lk]
+    return None
+
+
+class AliceBlueSymbolData(SymbolData):
+    """Frozen-safe Aliceblue scrip/contract master specification container."""
+
+    def __init__(
+        self,
+        symbol_info: Any,
+        has_been_json_encoded: bool = False,
+        *,
+        asset_type: str = "STK",
+    ) -> None:
+        isolated = snapshot_payload(symbol_info)
+        super().__init__(isolated, has_been_json_encoded)
+        self.exchange_name = "ALICEBLUE"
+        self.asset_type = asset_type
+        self.local_update_time = time.time()
+        self.symbol_data: Any = isolated if has_been_json_encoded else None
+        self.has_been_init_data = False
+
+    def init_data(self) -> AliceBlueSymbolData:
+        if self.has_been_init_data:
+            return self
+        if not self.has_been_json_encoded:
+            self.symbol_data = decode_aliceblue_json(
+                self.symbol_info, container_name=type(self).__name__
+            )
+            self.has_been_json_encoded = True
+
+        rows = extract_result_rows(self.symbol_data)
+        row: Mapping[str, Any] = rows[0] if rows else {}
+        exch = str(_get_ci(row, "exch", "exchange") or "").strip().upper()
+        tok = _get_ci(row, "token", "instrumentId", "instrument_id")
+        self.symbol_name = f"{exch}:{tok}" if (exch and tok is not None) else ""
+        self.base_asset = (
+            str(
+                _get_ci(row, "symbol", "trading_symbol", "tradingsymbol", "tradingSymbol") or ""
+            ).strip()
+            or None
+        )
+        self.quote_asset = "INR"
+        self.fee_currency = "INR"
+        self.price_unit = opt_decimal_float(_get_ci(row, "tick_size", "ticksize")) or 0.05
+        lot = opt_decimal_float(_get_ci(row, "lot_size", "lotsize", "board_lot_quantity")) or 1.0
+        self.qty_unit = lot
+        self.min_qty = lot
+        self.max_qty = 50000000.0
+        self.contract_multiplier = 1.0
+        self.order_types = ("LIMIT", "MARKET", "SL", "SLM")
+        self.time_in_force = ("DAY", "IOC")
+        self.has_been_init_data = True
+        return self
