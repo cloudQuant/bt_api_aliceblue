@@ -22,6 +22,8 @@ from urllib.parse import urlparse
 
 from bt_api_base.contracts.errors import ContractError
 
+from bt_api_aliceblue._url_security import validate_outbound_base_url
+
 AliceBlueEnvironment = Literal["live", "sandbox", "paper"]
 
 LIVE_REST_BASE_URL = "https://a3.aliceblueonline.com"
@@ -159,43 +161,18 @@ def validate_environment_url(
     url: str,
     *,
     label: str = "rest_base_url",
+    allow_private_network: bool = False,
 ) -> str:
-    """Ensure a configured URL matches `environment` without cross-wiring paper/sandbox to live."""
-    cleaned = str(url or "").strip().rstrip("/")
-    if not cleaned:
-        raise ContractError(f"[ALICEBLUE] {label} must not be empty")
-    parsed = urlparse(cleaned)
-    scheme = (parsed.scheme or "").lower()
-    host = (parsed.hostname or "").lower()
-    if scheme not in {"https", "wss", "http", "ws"} or not host:
-        raise ContractError(f"[ALICEBLUE] Invalid {label} URL: {url!r}")
-    if scheme in {"http", "ws"} and host not in _ALLOWED_PLAIN_HTTP_HOSTS:
-        raise ContractError(
-            f"[ALICEBLUE] Non-TLS {label} {url!r} is forbidden outside local test hosts"
-        )
-
-    if environment in {"paper", "sandbox"} and is_live_aliceblue_host(host):
-        raise ContractError(
-            f"[ALICEBLUE] Environment {environment!r} is forbidden from targeting "
-            f"live host {host!r}"
-        )
-    if environment == "sandbox" and host in _PAPER_SENTINEL_HOSTS:
-        raise ContractError(
-            "[ALICEBLUE] Aliceblue provides no public retail sandbox host; "
-            "environment='sandbox'/'uat' requires an explicit non-live custom_rest_url "
-            "(or use environment='paper' for local offline paper simulation)"
-        )
-    if environment == "live":
-        if host in _PAPER_SENTINEL_HOSTS or host in _ALLOWED_PLAIN_HTTP_HOSTS:
-            raise ContractError(
-                f"[ALICEBLUE] Environment 'live' is forbidden from targeting non-live host {host!r}"
-            )
-        if "uat" in host or "sandbox" in host or host.endswith(".example"):
-            raise ContractError(
-                f"[ALICEBLUE] Environment 'live' is forbidden from targeting "
-                f"sandbox/UAT host {host!r}"
-            )
-    return cleaned
+    """Ensure a configured URL matches `environment` without SSRF or cross-wiring."""
+    return validate_outbound_base_url(
+        environment,
+        url,
+        label=label,
+        allowed_plain_http_hosts=_ALLOWED_PLAIN_HTTP_HOSTS,
+        paper_sentinel_hosts=_PAPER_SENTINEL_HOSTS,
+        is_live_host_fn=is_live_aliceblue_host,
+        allow_private_network=allow_private_network,
+    )
 
 
 def resolve_endpoint_profile(

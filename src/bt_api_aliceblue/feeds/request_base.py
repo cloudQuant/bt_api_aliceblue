@@ -46,6 +46,7 @@ from bt_api_base.feeds.feed import Feed
 from bt_api_base.persistence.canonical_json import canonical_decimal_text
 from bt_api_base.rate_limiter import RateLimiter, RateLimitRule, RateLimitScope, RateLimitType
 
+from bt_api_aliceblue._url_security import normalize_aliceblue_request_path
 from bt_api_aliceblue.auth import (
     DEFAULT_USER_AGENT,
     build_aliceblue_headers,
@@ -390,14 +391,12 @@ class AliceBlueRequestData(Feed, RestFeedMixin):
             raise ContractError("[ALICEBLUE] AliceBlueRequestData is already closed")
         if endpoint_key_or_path in self._params.rest_paths:
             resolved_method = method or self._params.get_rest_method(endpoint_key_or_path)
-            resolved_path = self._params.get_rest_path(endpoint_key_or_path)
+            resolved_path = normalize_aliceblue_request_path(
+                self._params.get_rest_path(endpoint_key_or_path)
+            )
         else:
             resolved_method = method or "POST"
-            resolved_path = (
-                endpoint_key_or_path
-                if endpoint_key_or_path.startswith("/")
-                else f"/{endpoint_key_or_path}"
-            )
+            resolved_path = normalize_aliceblue_request_path(endpoint_key_or_path)
 
         headers = self._build_headers(include_authorization=include_authorization)
         encoded_body = _encode_json_body(body) if resolved_method.upper() != "GET" else None
@@ -444,14 +443,12 @@ class AliceBlueRequestData(Feed, RestFeedMixin):
             raise ContractError("[ALICEBLUE] AliceBlueRequestData is already closed")
         if endpoint_key_or_path in self._params.rest_paths:
             resolved_method = method or self._params.get_rest_method(endpoint_key_or_path)
-            resolved_path = self._params.get_rest_path(endpoint_key_or_path)
+            resolved_path = normalize_aliceblue_request_path(
+                self._params.get_rest_path(endpoint_key_or_path)
+            )
         else:
             resolved_method = method or "POST"
-            resolved_path = (
-                endpoint_key_or_path
-                if endpoint_key_or_path.startswith("/")
-                else f"/{endpoint_key_or_path}"
-            )
+            resolved_path = normalize_aliceblue_request_path(endpoint_key_or_path)
 
         headers = self._build_headers(include_authorization=include_authorization)
         encoded_body = _encode_json_body(body) if resolved_method.upper() != "GET" else None
@@ -486,7 +483,9 @@ class AliceBlueRequestData(Feed, RestFeedMixin):
         clean_exch = validate_no_control_chars(
             str(exchange or "").strip().upper(), field_name="exchange"
         )
-        path = self._params.get_rest_path("get_contract_master_csv", exchange=clean_exch)
+        path = normalize_aliceblue_request_path(
+            self._params.get_rest_path("get_contract_master_csv", exchange=clean_exch)
+        )
         headers = {
             "Accept": "text/csv,application/json",
             "User-Agent": self._user_agent,

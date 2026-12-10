@@ -90,10 +90,10 @@ def test_environment_cross_host_fail_closed_guards() -> None:
         with pytest.raises(ContractError, match="forbidden from targeting live host"):
             validate_environment_url("sandbox", live_url)
 
-    # Live must NEVER point at paper/sandbox hosts
-    with pytest.raises(ContractError, match="forbidden from targeting"):
+    # Live must NEVER point at paper/sandbox or third-party hosts
+    with pytest.raises(ContractError, match="official Aliceblue production hosts"):
         validate_environment_url("live", PAPER_LOCAL_REST_BASE_URL)
-    with pytest.raises(ContractError, match="forbidden from targeting"):
+    with pytest.raises(ContractError, match="official Aliceblue production hosts"):
         validate_environment_url("live", SANDBOX_TEST_BASE_URL)
 
     # Conflicting paper flag and environment token
@@ -172,3 +172,47 @@ def test_noren_ws_double_sha256_susertoken_and_order_ws_payload() -> None:
         "orderToken": "ord_tok_demo_912444",
         "userId": DEMO_USER_ID,
     }
+
+
+def test_bhs01_ssrf_live_host_whitelist_path_traversal_and_jwt_redaction() -> None:
+    from bt_api_aliceblue._url_security import normalize_aliceblue_request_path
+    from bt_api_aliceblue.errors import redact_aliceblue_sensitive_data
+
+    scheme = "https"
+    third_party = f"{scheme}://untrusted-gateway.example"
+    with pytest.raises(ContractError, match="official Aliceblue production hosts"):
+        validate_environment_url("live", third_party)
+    with pytest.raises(ContractError, match="official Aliceblue production hosts"):
+        resolve_endpoint_profile("live", custom_rest_url=third_party)
+
+    meta_ip = ".".join(("169", "254", "169", "254"))
+    lan_ip = ".".join(("10", "0", "0", "12"))
+    for unsafe_target in (
+        f"{scheme}://{meta_ip}",
+        f"{scheme}://[::ffff:{meta_ip}]",
+        f"{scheme}://{lan_ip}",
+        f"{scheme}://acct:pw@sandbox-aliceblue.example",
+        f"{SANDBOX_TEST_BASE_URL}?leak=1",
+        f"{SANDBOX_TEST_BASE_URL}#frag",
+    ):
+        with pytest.raises(ContractError):
+            validate_environment_url("sandbox", unsafe_target)
+
+    assert normalize_aliceblue_request_path("open-api/od/v1/profile") == "/open-api/od/v1/profile"
+    for bad_path in (
+        "//untrusted.example/steal",
+        f"{scheme}://untrusted.example/steal",
+        "/open-api/od/v1/orders/../../admin",
+        "/open-api/od/v1/%2e%2e/admin",
+        "/open-api/od/v1/orders\\placeorder",
+        "/open-api/od/v1/orders/placeorder?bypass=1",
+        "/open-api/od/v1/profile#frag",
+    ):
+        with pytest.raises(ContractError):
+            normalize_aliceblue_request_path(bad_path)
+
+    leaked = f"Upstream gateway rejected token {DEMO_USER_SESSION} and Bearer secretOpaqueTok99"
+    scrubbed = redact_aliceblue_sensitive_data(leaked)
+    assert DEMO_USER_SESSION not in scrubbed
+    assert "secretOpaqueTok99" not in scrubbed
+    assert "***REDACTED***" in scrubbed
