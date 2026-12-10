@@ -277,3 +277,83 @@ def test_ocr01_fqdn_trailing_dot_cgnat_6to4_pre_strip_ctrl_and_jwt_exp_bounds() 
     for bad_exp in (999_999_999_999_999_999, -10, 0):
         bad_jwt = _make_jwt(bad_exp)
         assert is_session_expired(bad_jwt, now_utc=datetime(2026, 12, 10, tzinfo=UTC)) is True
+
+
+def test_ocr03_03_double_encoding_scheme_split_strict_env_path_template_jwt_cap_and_redaction() -> (
+    None
+):
+    from bt_api_aliceblue._url_security import normalize_aliceblue_request_path
+    from bt_api_aliceblue.auth import MAX_JWT_TOKEN_CHARS, decode_jwt_exp_utc
+    from bt_api_aliceblue.errors import redact_aliceblue_sensitive_data, redact_aliceblue_value
+    from bt_api_aliceblue.exchange_data import AliceBlueExchangeDataStock
+
+    # 1. Multi-encoded path traversal (%252e%252e, %252f, %255c) blocked in paths & base URLs
+    for nested_bad in (
+        "/open-api/od/v1/%252e%252e/admin",
+        "/open-api/od/v1/%25252e%25252e/admin",
+        "/open-api/od/v1/orders%252f..%252fadmin",
+        "/open-api/od/v1/orders%255cplaceorder",
+        "/restpy/static/contract_master/{exchange}.csv",
+    ):
+        with pytest.raises(ContractError):
+            normalize_aliceblue_request_path(nested_bad)
+
+    with pytest.raises(ContractError):
+        validate_environment_url("sandbox", f"{SANDBOX_TEST_BASE_URL}/%252e%252e/admin")
+
+    # 2. Scheme category enforcement: REST rejects wss://, WS rejects https://
+    with pytest.raises(ContractError, match="HTTP\\(S\\) URL"):
+        resolve_endpoint_profile("sandbox", custom_rest_url="wss://sandbox-aliceblue.example")
+    with pytest.raises(ContractError, match="WS\\(S\\) URL"):
+        resolve_endpoint_profile(
+            "sandbox",
+            custom_rest_url=SANDBOX_TEST_BASE_URL,
+            custom_ws_url=SANDBOX_TEST_BASE_URL,
+        )
+
+    # Paper with explicit custom_rest_url derives matching WS/portal/contract URLs
+    paper_custom = resolve_endpoint_profile(
+        "paper", custom_rest_url="https://mock-aliceblue.example"
+    )
+    assert paper_custom.rest_base_url == "https://mock-aliceblue.example"
+    assert paper_custom.market_ws_url == "wss://mock-aliceblue.example/NorenWS"
+    assert paper_custom.contract_master_base_url == "https://mock-aliceblue.example"
+
+    # 3. Strict parse_aliceblue_environment rejects blank string, bool, and non-bool `paper`
+    for bad_env in ("", "   ", "live\r\n", True, False):
+        with pytest.raises(ContractError):
+            parse_aliceblue_environment(bad_env)  # type: ignore[arg-type]
+    for bad_paper in ("false", "true", 1, 0):
+        with pytest.raises(ContractError):
+            parse_aliceblue_environment(None, paper=bad_paper)  # type: ignore[arg-type]
+
+    # 4. get_rest_path rejects unexpanded `{exchange}` placeholders & segment traversal
+    ex_data = AliceBlueExchangeDataStock(environment="paper")
+    assert (
+        ex_data.get_rest_path("get_contract_master_csv", exchange="NSE")
+        == "/restpy/static/contract_master/NSE.csv"
+    )
+    with pytest.raises(ContractError, match="Unexpanded"):
+        ex_data.get_rest_path("get_contract_master_csv")
+    for bad_seg in ("../etc", "NSE/../../secret", "NSE%2e%2e", "NSE?leak=1", "", True):
+        with pytest.raises(ContractError):
+            ex_data.get_rest_path("get_contract_master_csv", exchange=bad_seg)
+
+    # 5. Oversized (> 16 KiB) JWT fails closed as expired immediately without Base64 DoS
+    giant_jwt = "eyJhbGciOiJSUzI1NiJ9." + ("A" * (MAX_JWT_TOKEN_CHARS + 100)) + ".sig"
+    assert decode_jwt_exp_utc(giant_jwt) == datetime(1970, 1, 1, tzinfo=UTC)
+    assert is_session_expired(giant_jwt, now_utc=datetime(2026, 12, 10, tzinfo=UTC)) is True
+
+    # 6. Extended redaction stops before `#`, `;`, `)`, `]` and scrubs `secret_key`
+    leaked_line = (
+        "(secret_key=myTopSecret999; appCode=app_abc_123#frag) "
+        "[checkSum:chk_xyz_789] userSession=sess_999"
+    )
+    scrubbed_line = redact_aliceblue_sensitive_data(leaked_line)
+    assert "myTopSecret999" not in scrubbed_line
+    assert "app_abc_123" not in scrubbed_line
+    assert "chk_xyz_789" not in scrubbed_line
+    assert "sess_999" not in scrubbed_line
+    assert "#frag)" in scrubbed_line
+    assert "]" in scrubbed_line
+    assert redact_aliceblue_value({"secret_key": "s3cr3t"}) == {"secret_key": "***REDACTED***"}

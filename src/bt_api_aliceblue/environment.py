@@ -16,13 +16,14 @@ Honest environment topology:
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from typing import Literal
 from urllib.parse import urlparse
 
 from bt_api_base.contracts.errors import ContractError
 
-from bt_api_aliceblue._url_security import validate_outbound_base_url
+from bt_api_aliceblue._url_security import ExpectedUrlKind, validate_outbound_base_url
 
 AliceBlueEnvironment = Literal["live", "sandbox", "paper"]
 
@@ -41,6 +42,7 @@ PAPER_LOCAL_ORDER_WS_URL = "wss://paper-aliceblue.example/open-api/order-notify/
 PAPER_LOCAL_WEBHOOK_BASE_URL = "https://paper-aliceblue.example/webhook"
 PAPER_LOCAL_CONTRACT_MASTER_URL = "https://paper-aliceblue.example/contracts"
 
+_CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
 _LIVE_HOSTS: frozenset[str] = frozenset(
     {
         "a3.aliceblueonline.com",
@@ -128,8 +130,20 @@ def parse_aliceblue_environment(
     paper: bool | None = None,
 ) -> AliceBlueEnvironment:
     """Normalize environment string / `paper` flag fail-closed."""
-    if raw_environment is not None and str(raw_environment).strip():
-        token = str(raw_environment).strip().lower()
+    if paper is not None and not isinstance(paper, bool):
+        raise ContractError(f"[ALICEBLUE] paper must be a bool or None, got {type(paper).__name__}")
+    if raw_environment is not None:
+        if isinstance(raw_environment, bool) or not isinstance(raw_environment, str):
+            raise ContractError(
+                f"[ALICEBLUE] environment must be a non-empty string or None, "
+                f"got {raw_environment!r}"
+            )
+        if _CONTROL_CHAR_RE.search(raw_environment) or not raw_environment.strip():
+            raise ContractError(
+                f"[ALICEBLUE] environment must not be blank or contain control characters: "
+                f"{raw_environment!r}"
+            )
+        token = raw_environment.strip().lower()
         if token in {"live", "prod", "production"}:
             resolved: AliceBlueEnvironment = "live"
         elif token in {"sandbox", "uat", "testnet"}:
@@ -161,6 +175,7 @@ def validate_environment_url(
     url: str,
     *,
     label: str = "rest_base_url",
+    expected_kind: ExpectedUrlKind = "any",
     allow_private_network: bool = False,
 ) -> str:
     """Ensure a configured URL matches `environment` without SSRF or cross-wiring."""
@@ -168,6 +183,7 @@ def validate_environment_url(
         environment,
         url,
         label=label,
+        expected_kind=expected_kind,
         allowed_plain_http_hosts=_ALLOWED_PLAIN_HTTP_HOSTS,
         paper_sentinel_hosts=_PAPER_SENTINEL_HOSTS,
         is_live_host_fn=is_live_aliceblue_host,
@@ -184,6 +200,7 @@ def resolve_endpoint_profile(
     custom_contract_master_url: str | None = None,
 ) -> AliceBlueEndpointProfile:
     """Resolve and validate the complete Aliceblue endpoint profile for `environment`."""
+    environment = parse_aliceblue_environment(environment)
     if environment == "live":
         rest_url = LIVE_REST_BASE_URL
         portal_url = LIVE_PORTAL_BASE_URL
@@ -192,13 +209,22 @@ def resolve_endpoint_profile(
         webhook_url = LIVE_WEBHOOK_BASE_URL
         contract_url = LIVE_CONTRACT_MASTER_BASE_URL
     elif environment == "sandbox":
-        if custom_rest_url is None or not custom_rest_url.strip():
+        if (
+            custom_rest_url is None
+            or isinstance(custom_rest_url, bool)
+            or not str(custom_rest_url).strip()
+        ):
             raise ContractError(
                 "[ALICEBLUE] Official Aliceblue API has no public retail sandbox URL; "
                 "specify a non-live custom_rest_url for environment='sandbox' or use "
                 "environment='paper' for local paper execution"
             )
-        rest_url = validate_environment_url("sandbox", custom_rest_url, label="custom_rest_url")
+        rest_url = validate_environment_url(
+            "sandbox",
+            custom_rest_url,
+            label="custom_rest_url",
+            expected_kind="http",
+        )
         parsed_rest = urlparse(rest_url)
         ws_scheme = "ws" if parsed_rest.scheme == "http" else "wss"
         netloc = parsed_rest.netloc
@@ -208,37 +234,115 @@ def resolve_endpoint_profile(
         webhook_url = f"{rest_url}/webhook"
         contract_url = rest_url
     else:
-        rest_url = PAPER_LOCAL_REST_BASE_URL
-        portal_url = PAPER_LOCAL_PORTAL_BASE_URL
-        market_ws_url = PAPER_LOCAL_MARKET_WS_URL
-        order_ws_url = PAPER_LOCAL_ORDER_WS_URL
-        webhook_url = PAPER_LOCAL_WEBHOOK_BASE_URL
-        contract_url = PAPER_LOCAL_CONTRACT_MASTER_URL
+        if (
+            custom_rest_url is not None
+            and not isinstance(custom_rest_url, bool)
+            and str(custom_rest_url).strip()
+        ):
+            rest_url = validate_environment_url(
+                "paper",
+                custom_rest_url,
+                label="custom_rest_url",
+                expected_kind="http",
+            )
+            parsed_rest = urlparse(rest_url)
+            ws_scheme = "ws" if parsed_rest.scheme == "http" else "wss"
+            netloc = parsed_rest.netloc
+            portal_url = f"{rest_url}/portal"
+            market_ws_url = f"{ws_scheme}://{netloc}/NorenWS"
+            order_ws_url = f"{ws_scheme}://{netloc}/open-api/order-notify/websocket"
+            webhook_url = f"{rest_url}/webhook"
+            contract_url = rest_url
+        else:
+            rest_url = PAPER_LOCAL_REST_BASE_URL
+            portal_url = PAPER_LOCAL_PORTAL_BASE_URL
+            market_ws_url = PAPER_LOCAL_MARKET_WS_URL
+            order_ws_url = PAPER_LOCAL_ORDER_WS_URL
+            webhook_url = PAPER_LOCAL_WEBHOOK_BASE_URL
+            contract_url = PAPER_LOCAL_CONTRACT_MASTER_URL
 
-    if custom_rest_url is not None and custom_rest_url.strip():
-        rest_url = validate_environment_url(environment, custom_rest_url, label="custom_rest_url")
+    if custom_rest_url is not None:
+        if isinstance(custom_rest_url, bool) or not str(custom_rest_url).strip():
+            raise ContractError("[ALICEBLUE] custom_rest_url must not be blank or bool")
+        rest_url = validate_environment_url(
+            environment,
+            custom_rest_url,
+            label="custom_rest_url",
+            expected_kind="http",
+        )
     else:
-        rest_url = validate_environment_url(environment, rest_url, label="rest_base_url")
+        rest_url = validate_environment_url(
+            environment,
+            rest_url,
+            label="rest_base_url",
+            expected_kind="http",
+        )
 
-    if custom_ws_url is not None and custom_ws_url.strip():
-        market_ws_url = validate_environment_url(environment, custom_ws_url, label="custom_ws_url")
+    portal_url = validate_environment_url(
+        environment,
+        portal_url,
+        label="portal_base_url",
+        expected_kind="http",
+    )
+    webhook_url = validate_environment_url(
+        environment,
+        webhook_url,
+        label="webhook_base_url",
+        expected_kind="http",
+    )
+
+    if custom_ws_url is not None:
+        if isinstance(custom_ws_url, bool) or not str(custom_ws_url).strip():
+            raise ContractError("[ALICEBLUE] custom_ws_url must not be blank or bool")
+        market_ws_url = validate_environment_url(
+            environment,
+            custom_ws_url,
+            label="custom_ws_url",
+            expected_kind="ws",
+        )
     else:
-        market_ws_url = validate_environment_url(environment, market_ws_url, label="market_ws_url")
+        market_ws_url = validate_environment_url(
+            environment,
+            market_ws_url,
+            label="market_ws_url",
+            expected_kind="ws",
+        )
 
-    if custom_order_ws_url is not None and custom_order_ws_url.strip():
+    if custom_order_ws_url is not None:
+        if isinstance(custom_order_ws_url, bool) or not str(custom_order_ws_url).strip():
+            raise ContractError("[ALICEBLUE] custom_order_ws_url must not be blank or bool")
         order_ws_url = validate_environment_url(
-            environment, custom_order_ws_url, label="custom_order_ws_url"
+            environment,
+            custom_order_ws_url,
+            label="custom_order_ws_url",
+            expected_kind="ws",
         )
     else:
-        order_ws_url = validate_environment_url(environment, order_ws_url, label="order_ws_url")
+        order_ws_url = validate_environment_url(
+            environment,
+            order_ws_url,
+            label="order_ws_url",
+            expected_kind="ws",
+        )
 
-    if custom_contract_master_url is not None and custom_contract_master_url.strip():
+    if custom_contract_master_url is not None:
+        if (
+            isinstance(custom_contract_master_url, bool)
+            or not str(custom_contract_master_url).strip()
+        ):
+            raise ContractError("[ALICEBLUE] custom_contract_master_url must not be blank or bool")
         contract_url = validate_environment_url(
-            environment, custom_contract_master_url, label="custom_contract_master_url"
+            environment,
+            custom_contract_master_url,
+            label="custom_contract_master_url",
+            expected_kind="http",
         )
     else:
         contract_url = validate_environment_url(
-            environment, contract_url, label="contract_master_base_url"
+            environment,
+            contract_url,
+            label="contract_master_base_url",
+            expected_kind="http",
         )
 
     return AliceBlueEndpointProfile(

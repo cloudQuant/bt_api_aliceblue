@@ -1,35 +1,43 @@
 """Outbound URL/SSRF whitelist and HTTP request-path traversal guards for `bt_api_aliceblue`.
 
-Enforces defensive transport invariants (`BHS-01`, `OCR-01`):
+Enforces defensive transport invariants (`BHS-01`, `OCR-01`, `OCR03-03`):
 1. `live` environment URLs MUST resolve strictly to official `*.aliceblueonline.com` production
    hosts over `https://` or `wss://` (preventing Bearer RS256 JWT exfiltration to third-party
    hosts via `custom_rest_url` / `custom_ws_url`).
 2. Trailing FQDN root dots (e.g. `a3.aliceblueonline.com.`) are normalized before live-host checks
    and rejected so `sandbox`/`paper` can never bypass live-host isolation via DNS root-dot aliases.
-3. All configured base URLs reject embedded `username:password@` credentials, query strings (`?`),
+3. REST/HTTP vs WebSocket URL categories (`expected_kind="http"` vs `"ws"`) are strictly separated
+   after live-host isolation checks so `wss://` cannot be configured as a REST base URL and
+   `https://` cannot be configured as a WebSocket endpoint.
+4. All configured base URLs reject embedded `username:password@` credentials, query strings (`?`),
    fragments (`#`), control characters (inspected BEFORE `.strip()`), and link-local /
    cloud-metadata / unspecified / multicast / non-global IP literals (including IPv4-mapped IPv6
    `::ffff:169.254.169.254`, 6to4 `2002::/16`, Teredo `2001::/32`, and Carrier-Grade NAT
    `100.64.0.0/10`). Non-global LAN/CGNAT IPs are blocked unless `allow_private_network=True` is
    explicitly opted in for an isolated sandbox harness.
-4. Relative REST request paths reject control characters (inspected BEFORE `.strip()`),
+5. Relative REST request paths reject control characters (inspected BEFORE `.strip()`),
    protocol-relative prefixes (`//`), backslashes (`\\`), `.` / `..` dot-segment traversal,
-   percent-encoded traversal (`%2e`, `%2f`, `%5c`), and inline query/fragment suffixes (`?`, `#`).
+   single- and multi-encoded traversal (`%2e`, `%252e`, `%2f`, `%252f`, `%5c`, `%255c`), and
+   inline query/fragment suffixes (`?`, `#`).
 """
 
 from __future__ import annotations
 
 import ipaddress
 import re
+from typing import Literal
 from urllib.parse import unquote, urlparse
 
 from bt_api_base.contracts.errors import ContractError
 
 __all__ = [
+    "ExpectedUrlKind",
     "OFFICIAL_LIVE_ALICEBLUE_HOSTS",
     "normalize_aliceblue_request_path",
     "validate_outbound_base_url",
 ]
+
+ExpectedUrlKind = Literal["http", "ws", "any"]
 
 OFFICIAL_LIVE_ALICEBLUE_HOSTS: frozenset[str] = frozenset(
     {
@@ -42,13 +50,40 @@ OFFICIAL_LIVE_ALICEBLUE_HOSTS: frozenset[str] = frozenset(
 )
 
 _CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
-_ENCODED_TRAVERSAL_RE = re.compile(r"(?i)%(?:2e|2f|5c|00)")
+_ENCODED_TRAVERSAL_RE = re.compile(r"(?i)%(?:2e|2f|5c|00|3f|23)")
+_MAX_UNQUOTE_PASSES = 4
 
 
 def _check_no_control_chars(value: str, *, field_name: str) -> str:
     if _CONTROL_CHAR_RE.search(value):
         raise ContractError(f"[ALICEBLUE] {field_name} contains illegal control characters")
     return value
+
+
+def _multi_pass_decode_path(path_text: str, *, field_name: str, raw_input: object) -> str:
+    """Iteratively percent-decode `path_text`, blocking multi-encoded traversal."""
+    cur = path_text
+    for _ in range(_MAX_UNQUOTE_PASSES):
+        if _ENCODED_TRAVERSAL_RE.search(cur):
+            raise ContractError(
+                f"[ALICEBLUE] Percent-encoded path traversal is forbidden in {field_name}: "
+                f"{raw_input!r}"
+            )
+        nxt = _check_no_control_chars(unquote(cur), field_name=field_name)
+        if _ENCODED_TRAVERSAL_RE.search(nxt):
+            raise ContractError(
+                f"[ALICEBLUE] Multi-encoded path traversal is forbidden in {field_name}: "
+                f"{raw_input!r}"
+            )
+        if nxt == cur:
+            return cur
+        cur = nxt
+    if unquote(cur) != cur:
+        raise ContractError(
+            f"[ALICEBLUE] Excessive nested percent-encoding is forbidden in {field_name}: "
+            f"{raw_input!r}"
+        )
+    return cur
 
 
 def _inspect_single_ip(
@@ -119,16 +154,16 @@ def validate_outbound_base_url(
     url: str,
     *,
     label: str = "rest_base_url",
+    expected_kind: ExpectedUrlKind = "any",
     allowed_plain_http_hosts: frozenset[str] = frozenset(),
     paper_sentinel_hosts: frozenset[str] = frozenset(),
     is_live_host_fn: object = None,
     allow_private_network: bool = False,
 ) -> str:
-    """Validate an outbound REST/WS base URL against environment & SSRF rules."""
-    raw_unstripped = _check_no_control_chars(
-        "" if url is None else str(url),
-        field_name=label,
-    )
+    """Validate an outbound REST/WS base URL against environment, scheme-kind & SSRF rules."""
+    if url is None or isinstance(url, bool):
+        raise ContractError(f"[ALICEBLUE] {label} must be a non-empty URL string")
+    raw_unstripped = _check_no_control_chars(str(url), field_name=label)
     cleaned = raw_unstripped.strip().rstrip("/")
     if not cleaned:
         raise ContractError(f"[ALICEBLUE] {label} must not be empty")
@@ -150,8 +185,14 @@ def validate_outbound_base_url(
         )
     if "\\" in cleaned or _ENCODED_TRAVERSAL_RE.search(cleaned):
         raise ContractError(f"[ALICEBLUE] Illegal path characters in {label}: {url!r}")
-    if parsed.path and any(seg in {".", ".."} for seg in parsed.path.split("/") if seg):
-        raise ContractError(f"[ALICEBLUE] Dot-segment traversal is forbidden in {label}: {url!r}")
+    if parsed.path:
+        decoded_base_path = _multi_pass_decode_path(parsed.path, field_name=label, raw_input=url)
+        if "\\" in decoded_base_path or "?" in decoded_base_path or "#" in decoded_base_path:
+            raise ContractError(f"[ALICEBLUE] Illegal encoded characters in {label}: {url!r}")
+        if any(seg in {".", ".."} for seg in decoded_base_path.split("/") if seg):
+            raise ContractError(
+                f"[ALICEBLUE] Dot-segment traversal is forbidden in {label}: {url!r}"
+            )
 
     is_live = (
         bool(is_live_host_fn(host))
@@ -168,6 +209,11 @@ def validate_outbound_base_url(
         raise ContractError(
             f"[ALICEBLUE] Trailing FQDN dot is forbidden in {label} hostname: {raw_host!r}"
         )
+
+    if expected_kind == "http" and scheme not in {"https", "http"}:
+        raise ContractError(f"[ALICEBLUE] {label} requires an HTTP(S) URL, got {url!r}")
+    if expected_kind == "ws" and scheme not in {"wss", "ws"}:
+        raise ContractError(f"[ALICEBLUE] {label} requires a WS(S) URL, got {url!r}")
 
     if scheme in {"http", "ws"} and host not in allowed_plain_http_hosts:
         raise ContractError(
@@ -203,11 +249,10 @@ def validate_outbound_base_url(
 
 
 def normalize_aliceblue_request_path(raw_path: str) -> str:
-    """Validate and canonicalize a relative REST path, blocking traversal and query injection."""
-    raw_unstripped = _check_no_control_chars(
-        "" if raw_path is None else str(raw_path),
-        field_name="request_path",
-    )
+    """Validate and canonicalize a relative REST path, blocking nested-encoded traversal."""
+    if raw_path is None or isinstance(raw_path, bool):
+        raise ContractError("[ALICEBLUE] Request path must be a non-empty string")
+    raw_unstripped = _check_no_control_chars(str(raw_path), field_name="request_path")
     text = raw_unstripped.strip()
     if not text:
         raise ContractError("[ALICEBLUE] Request path must not be empty")
@@ -220,9 +265,9 @@ def normalize_aliceblue_request_path(raw_path: str) -> str:
             f"[ALICEBLUE] Backslashes, inline query strings, and fragments are forbidden in "
             f"request path: {raw_path!r}"
         )
-    if _ENCODED_TRAVERSAL_RE.search(text):
+    if "{" in text or "}" in text:
         raise ContractError(
-            f"[ALICEBLUE] Percent-encoded path traversal is forbidden in request path: {raw_path!r}"
+            f"[ALICEBLUE] Unexpanded template brace in request path is forbidden: {raw_path!r}"
         )
 
     prefixed = text if text.startswith("/") else f"/{text}"
@@ -230,10 +275,10 @@ def normalize_aliceblue_request_path(raw_path: str) -> str:
         raise ContractError(
             f"[ALICEBLUE] Duplicate slashes are forbidden in request path: {raw_path!r}"
         )
-    decoded = _check_no_control_chars(unquote(prefixed), field_name="request_path")
-    if "\\" in decoded or "?" in decoded or "#" in decoded:
+    decoded = _multi_pass_decode_path(prefixed, field_name="request_path", raw_input=raw_path)
+    if "\\" in decoded or "?" in decoded or "#" in decoded or "//" in decoded:
         raise ContractError(
-            f"[ALICEBLUE] Encoded query/backslash is forbidden in request path: {raw_path!r}"
+            f"[ALICEBLUE] Encoded query/backslash/slash is forbidden in request path: {raw_path!r}"
         )
     segments = [seg for seg in decoded.split("/") if seg]
     if not segments or any(seg in {".", ".."} for seg in segments):

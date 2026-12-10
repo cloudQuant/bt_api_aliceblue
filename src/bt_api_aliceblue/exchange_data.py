@@ -160,10 +160,44 @@ class AliceBlueExchangeData(ExchangeData):
         return method
 
     def get_rest_path(self, key: str, **params: Any) -> str:
+        from bt_api_aliceblue._url_security import normalize_aliceblue_request_path
+
         path = self.rest_paths.get(key)
         if not path:
             raise ContractError(f"[{self.exchange_name}] Unknown REST endpoint key {key!r}")
-        return path.format(**params) if params else path
+        clean_params: dict[str, str] = {}
+        for k, v in params.items():
+            if v is None or isinstance(v, bool):
+                raise ContractError(
+                    f"[{self.exchange_name}] Path parameter {k!r} must be a non-empty string"
+                )
+            raw_v = str(v)
+            if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_v):
+                raise ContractError(
+                    f"[{self.exchange_name}] Path parameter {k!r} contains control characters"
+                )
+            seg = raw_v.strip()
+            if (
+                not seg
+                or seg in {".", ".."}
+                or ".." in seg
+                or any(bad in seg for bad in ("/", "\\", "%", "?", "#", "{", "}"))
+            ):
+                raise ContractError(
+                    f"[{self.exchange_name}] Illegal path segment value for {k!r}: {v!r}"
+                )
+            clean_params[k] = seg
+        try:
+            rendered = path.format(**clean_params) if clean_params else path
+        except KeyError as exc:
+            raise ContractError(
+                f"[{self.exchange_name}] Missing required path parameter {exc} for {key!r}"
+            ) from None
+        if "{" in rendered or "}" in rendered:
+            raise ContractError(
+                f"[{self.exchange_name}] Unexpanded path template placeholder in {rendered!r}"
+            )
+        return normalize_aliceblue_request_path(rendered)
 
     def get_rest_url(self, key: str, **params: str) -> tuple[str, str]:
         method = self.get_rest_method(key)

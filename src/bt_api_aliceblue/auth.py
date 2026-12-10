@@ -45,6 +45,7 @@ from bt_api_aliceblue.environment import (
 
 _IST = ZoneInfo("Asia/Kolkata")
 _CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
+MAX_JWT_TOKEN_CHARS = 16_384
 _MAX_VALID_JWT_EXP_SEC = 32_503_680_000.0  # 3000-01-01T00:00:00Z upper sanity ceiling
 _EPOCH_ZERO_UTC = datetime(1970, 1, 1, tzinfo=UTC)
 
@@ -73,6 +74,7 @@ ALICEBLUE_CREDENTIAL_SLOTS: tuple[CredentialSlotSpec, ...] = (
 __all__ = [
     "ALICEBLUE_CREDENTIAL_SLOTS",
     "DEFAULT_USER_AGENT",
+    "MAX_JWT_TOKEN_CHARS",
     "build_aliceblue_headers",
     "build_noren_ws_connect_payload",
     "build_order_ws_subscribe_payload",
@@ -157,6 +159,10 @@ def decode_jwt_exp_utc(token: str) -> datetime | None:
     Note: Signature verification is performed server-side by Aliceblue IDaaS (`RS256`); client-side
     `exp` inspection only enables fail-closed detection of already-expired JWT sessions offline.
     """
+    if isinstance(token, bool) or not isinstance(token, str):
+        return _EPOCH_ZERO_UTC
+    if len(token) > MAX_JWT_TOKEN_CHARS:
+        return _EPOCH_ZERO_UTC
     parts = token.split(".")
     if len(parts) != 3 or not parts[1]:
         return None

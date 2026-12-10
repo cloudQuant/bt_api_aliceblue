@@ -58,8 +58,9 @@ _EC_CODE_IN_TEXT_RE = re.compile(r"\b(EC[0-9]{3})\b", re.IGNORECASE)
 _SENSITIVE_FIELD_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(
         r"(?i)(authorization|usersession|user_session|susertoken|ordertoken|order_token|"
-        r"checksum|apisecret|api_secret|authcode|auth_code|appcode|app_code)"
-        r"([\"'\s:=]+(?:bearer\s+)?)([^\s\"',}&]+)"
+        r"checksum|apisecret|api_secret|secret_key|api_key|apikey|access_token|accesstoken|"
+        r"refresh_token|authcode|auth_code|appcode|app_code)"
+        r"([\"'\s:=]+(?:bearer\s+)?)([^\s\"',}&#;)\]]+)"
     ),
     re.compile(r"(?i)(\bbearer)(\s+)([A-Za-z0-9._~+/=-]{8,})"),
     re.compile(r"()()(\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,})"),
@@ -75,6 +76,7 @@ _SENSITIVE_MAPPING_KEYS: frozenset[str] = frozenset(
         "checksum",
         "apisecret",
         "api_secret",
+        "secret_key",
         "authcode",
         "auth_code",
         "appcode",
