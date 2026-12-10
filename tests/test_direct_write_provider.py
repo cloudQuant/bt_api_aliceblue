@@ -637,3 +637,286 @@ def test_ocr03_amend_zero_negative_price_sl_trigger_preservation_and_cancel_symb
         assert proj.venue_extensions["sl_trigger_price"] == "1340.25"
     finally:
         feed.disconnect()
+
+
+def test_ocr03_01_amend_lot_size_unit_coupling_dup_coid_cold_remote_guards_and_close() -> None:
+    import json
+
+    recorded: list[httpx.Request] = []
+    remote_history_by_oid: dict[str, list[dict[str, object]]] = {
+        "REM-NFO-OPEN": [
+            {
+                "clientId": DEMO_USER_ID,
+                "brokerOrderId": "REM-NFO-OPEN",
+                "exchange": "NFO",
+                "instrumentId": "54957",
+                "transactionType": "BUY",
+                "orderType": "LIMIT",
+                "quantity": "100",
+                "filledQuantity": "50",
+                "price": "84.00",
+                "orderStatus": "OPEN",
+                "orderTag": "rem-open-tag",
+                "exchangeUpdateTime": "2026-08-19 10:25:04",
+            }
+        ],
+        "REM-NFO-TERM": [
+            # Chronological: oldest SUBMITTED first, newest COMPLETE last
+            {
+                "clientId": DEMO_USER_ID,
+                "brokerOrderId": "REM-NFO-TERM",
+                "exchange": "NFO",
+                "instrumentId": "54957",
+                "transactionType": "BUY",
+                "orderType": "LIMIT",
+                "quantity": "100",
+                "filledQuantity": "0",
+                "price": "84.00",
+                "orderStatus": "PUT ORDER REQ RECEIVED",
+                "exchangeUpdateTime": "2026-08-19 10:25:01",
+            },
+            {
+                "clientId": DEMO_USER_ID,
+                "brokerOrderId": "REM-NFO-TERM",
+                "exchange": "NFO",
+                "instrumentId": "54957",
+                "transactionType": "BUY",
+                "orderType": "LIMIT",
+                "quantity": "100",
+                "filledQuantity": "100",
+                "price": "84.00",
+                "orderStatus": "COMPLETE",
+                "exchangeUpdateTime": "2026-08-19 10:25:05",
+            },
+        ],
+        "REM-FOREIGN": [
+            {
+                "clientId": "OTHER_ACCT_777",
+                "brokerOrderId": "REM-FOREIGN",
+                "exchange": "NFO",
+                "instrumentId": "54957",
+                "transactionType": "BUY",
+                "orderType": "LIMIT",
+                "quantity": "100",
+                "filledQuantity": "0",
+                "price": "84.00",
+                "orderStatus": "OPEN",
+            }
+        ],
+    }
+
+    def _hist_handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        boid = str(body.get("brokerOrderId") or "")
+        rows = remote_history_by_oid.get(boid, [])
+        if not rows:
+            return httpx.Response(
+                200,
+                json={"status": "Not_ok", "errorCode": "EC918", "message": "No order history"},
+            )
+        return httpx.Response(200, json={"status": "Ok", "result": rows})
+
+    feed = AliceBlueRequestDataStock(
+        environment="sandbox",
+        custom_rest_url=SANDBOX_TEST_BASE_URL,
+        user_id=DEMO_USER_ID,
+        user_session=DEMO_USER_SESSION,
+        transport=build_aliceblue_mock_transport(
+            overrides={"/open-api/od/v1/orders/history": _hist_handler},
+            recorded_requests=recorded,
+        ),
+    )
+    nifty_spec = InstrumentSpec(
+        instrument_id=InstrumentId(
+            venue="ALICEBLUE",
+            market_type="STK",
+            canonical_symbol="NFO:54957",
+            native_symbol="54957",
+        ),
+        native_quantity_unit="shares",
+        tick_size=Decimal("0.05"),
+        lot_size=Decimal("50"),
+        min_qty=Decimal("100"),
+        max_qty=Decimal("5000"),
+    )
+    with AliceBlueDirectWriteProvider() as owned_writer:
+        owned_feed = owned_writer.feed
+        assert owned_feed.is_closed is False
+    assert owned_feed.is_closed is True
+
+    with AliceBlueDirectWriteProvider(
+        feed,
+        spec_resolver=lambda sym: nifty_spec if sym == "NFO:54957" else None,
+    ) as writer:
+        # 1. Cold-start price-only amend with quantity_unit="lots" MUST NOT multiply 100 shares
+        #    by lot_size=50 (no 5000-share 50x explosion!)
+        g_cold = _issue_grant(writer, intent_id="o31-cold", client_order_id="o31-cold-c1")
+        out_cold = writer.send_single_write(
+            g_cold,
+            "amend_order",
+            AmendOrderRequest(
+                symbol="NFO:54957",
+                order_id="REM-NFO-OPEN",
+                new_price=Decimal("84.50"),
+                quantity_unit="lots",
+            ),
+        )
+        assert out_cold.status == WriteStatus.SENT
+        modify_calls = [r for r in recorded if r.url.path.endswith("/orders/modify")]
+        assert len(modify_calls) == 1
+        assert json.loads(modify_calls[-1].content.decode("utf-8"))["quantity"] == 100
+
+        # 2. Place 2 lots (= 100 shares), then price-only amend with quantity_unit="shares"
+        #    MUST preserve 100 shares on wire (never false EC954 on 2 % 50!)
+        g_lots = _issue_grant(writer, intent_id="o31-lots", client_order_id="coid-lots-2")
+        out_lots = writer.send_single_write(
+            g_lots,
+            "place_order",
+            OrderRequest(
+                symbol="NFO:54957",
+                side=OrderSide.BUY,
+                order_type=OrderType.LIMIT,
+                quantity=Decimal("2"),
+                quantity_unit="lots",
+                price=Decimal("84.00"),
+                client_order_id="coid-lots-2",
+            ),
+        )
+        assert out_lots.status == WriteStatus.SENT
+
+        # Duplicate client_order_id on same account rejected pre-wire!
+        g_dup = _issue_grant(writer, intent_id="o31-dup", client_order_id="coid-lots-2")
+        out_dup = writer.send_single_write(
+            g_dup,
+            "place_order",
+            OrderRequest(
+                symbol="NFO:54957",
+                side=OrderSide.BUY,
+                order_type=OrderType.LIMIT,
+                quantity=Decimal("2"),
+                quantity_unit="lots",
+                price=Decimal("84.00"),
+                client_order_id="coid-lots-2",
+            ),
+        )
+        assert out_dup.status == WriteStatus.DEFINITE_REJECT
+        assert out_dup.error_code == "DUPLICATE_CLIENT_ORDER_ID"
+
+        g_px_only = _issue_grant(writer, intent_id="o31-px", client_order_id="o31-px-1")
+        out_px_only = writer.send_single_write(
+            g_px_only,
+            "amend_order",
+            AmendOrderRequest(
+                symbol="NFO:54957",
+                client_order_id="coid-lots-2",
+                new_price=Decimal("84.25"),
+                quantity_unit="shares",
+            ),
+        )
+        assert out_px_only.status == WriteStatus.SENT
+        modify_calls = [r for r in recorded if r.url.path.endswith("/orders/modify")]
+        assert len(modify_calls) == 2
+        assert json.loads(modify_calls[-1].content.decode("utf-8"))["quantity"] == 100
+
+        # 3. Cold-start remote terminal (chronological COMPLETE), foreign account, cross-symbol,
+        #    min_qty (100 > 50), EC973/EC974 SL trigger direction, and EC089 disclosed_quantity
+        g_term = _issue_grant(writer, intent_id="o31-term", client_order_id="o31-term-1")
+        out_term = writer.send_single_write(
+            g_term,
+            "amend_order",
+            AmendOrderRequest(
+                symbol="NFO:54957",
+                order_id="REM-NFO-TERM",
+                new_price=Decimal("85.00"),
+            ),
+        )
+        assert out_term.status == WriteStatus.DEFINITE_REJECT
+        assert out_term.error_code == "EC993"
+
+        g_for = _issue_grant(writer, intent_id="o31-for", client_order_id="o31-for-1")
+        out_for = writer.send_single_write(
+            g_for,
+            "amend_order",
+            AmendOrderRequest(
+                symbol="NFO:54957",
+                order_id="REM-FOREIGN",
+                new_price=Decimal("85.00"),
+            ),
+        )
+        assert out_for.status == WriteStatus.DEFINITE_REJECT
+        assert out_for.error_code == "ORDER_ACCOUNT_MISMATCH"
+
+        g_minq = _issue_grant(writer, intent_id="o31-minq", client_order_id="o31-minq-1")
+        out_minq = writer.send_single_write(
+            g_minq,
+            "place_order",
+            OrderRequest(
+                symbol="NFO:54957",
+                side=OrderSide.BUY,
+                order_type=OrderType.LIMIT,
+                quantity=Decimal("50"),
+                quantity_unit="shares",
+                price=Decimal("84.00"),
+                client_order_id="o31-minq-1",
+            ),
+        )
+        assert out_minq.status == WriteStatus.DEFINITE_REJECT
+        assert out_minq.error_code == "EC904"
+
+        g_ec973 = _issue_grant(writer, intent_id="o31-973", client_order_id="o31-973-1")
+        out_ec973 = writer.send_single_write(
+            g_ec973,
+            "place_order",
+            OrderRequest(
+                symbol="NFO:54957",
+                side=OrderSide.BUY,
+                order_type=OrderType.STOP_LIMIT,
+                quantity=Decimal("100"),
+                quantity_unit="shares",
+                price=Decimal("84.00"),
+                stop_price=Decimal("85.00"),
+                client_order_id="o31-973-1",
+            ),
+        )
+        assert out_ec973.status == WriteStatus.DEFINITE_REJECT
+        assert out_ec973.error_code == "EC973"
+
+        g_ec974 = _issue_grant(writer, intent_id="o31-974", client_order_id="o31-974-1")
+        out_ec974 = writer.send_single_write(
+            g_ec974,
+            "place_order",
+            OrderRequest(
+                symbol="NFO:54957",
+                side=OrderSide.SELL,
+                order_type=OrderType.STOP_LIMIT,
+                quantity=Decimal("100"),
+                quantity_unit="shares",
+                price=Decimal("85.00"),
+                stop_price=Decimal("84.00"),
+                client_order_id="o31-974-1",
+            ),
+        )
+        assert out_ec974.status == WriteStatus.DEFINITE_REJECT
+        assert out_ec974.error_code == "EC974"
+
+        g_ec089 = _issue_grant(writer, intent_id="o31-089", client_order_id="o31-089-1")
+        out_ec089 = writer.send_single_write(
+            g_ec089,
+            "place_order",
+            OrderRequest(
+                symbol="NFO:54957",
+                side=OrderSide.BUY,
+                order_type=OrderType.LIMIT,
+                quantity=Decimal("100"),
+                quantity_unit="shares",
+                price=Decimal("84.00"),
+                client_order_id="o31-089-1",
+                venue_extensions={"disclosed_quantity": 100},
+            ),
+        )
+        assert out_ec089.status == WriteStatus.DEFINITE_REJECT
+        assert out_ec089.error_code == "EC089"
+
+    # Caller-injected feed MUST NOT be closed by writer.__exit__!
+    assert feed.is_closed is False
+    feed.disconnect()

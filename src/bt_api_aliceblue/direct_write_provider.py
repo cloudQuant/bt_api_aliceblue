@@ -57,6 +57,7 @@ from bt_api_base.error import UnifiedRateLimitError
 from bt_api_base.exceptions import RequestFailedError
 
 from bt_api_aliceblue.containers import clean_token_id, extract_aliceblue_order_row
+from bt_api_aliceblue.containers._helpers import extract_result_rows
 from bt_api_aliceblue.errors import (
     classify_aliceblue_error,
     extract_aliceblue_error_from_exception,
@@ -411,6 +412,7 @@ class AliceBlueDirectWriteProvider:
         spec_resolver: Callable[[str], InstrumentSpec | None] | None = None,
     ) -> None:
         self.route = str(route or "ALICEBLUE___STK").strip().upper()
+        self._owns_feed = feed is None
         self._feed = (
             feed
             if feed is not None
@@ -433,6 +435,17 @@ class AliceBlueDirectWriteProvider:
     @property
     def feed(self) -> AliceBlueRequestDataStock:
         return self._feed
+
+    def close(self) -> None:
+        """Disconnect internally owned default feed without closing caller-injected feeds."""
+        if self._owns_feed:
+            self._feed.disconnect()
+
+    def __enter__(self) -> AliceBlueDirectWriteProvider:
+        return self
+
+    def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
+        self.close()
 
     def current_session_generation(self) -> int:
         with self._lock:
@@ -798,6 +811,95 @@ class AliceBlueDirectWriteProvider:
             )
         return None
 
+    @staticmethod
+    def _validate_sl_trigger_direction(
+        side: OrderSide | None,
+        ab_otype: str,
+        price: Decimal | None,
+        trig_px: Decimal,
+    ) -> tuple[str, str] | None:
+        if ab_otype != "SL" or side is None or price is None or trig_px <= Decimal("0"):
+            return None
+        if side == OrderSide.BUY and trig_px > price:
+            return (
+                "EC973",
+                f"For a buy SL order, slTriggerPrice ({trig_px}) cannot exceed price ({price})",
+            )
+        if side == OrderSide.SELL and trig_px < price:
+            return (
+                "EC974",
+                f"For a sell SL order, slTriggerPrice ({trig_px}) cannot be below price ({price})",
+            )
+        return None
+
+    @staticmethod
+    def _select_authoritative_remote_row(
+        raw_payload: Any,
+        *,
+        target_order_id: str,
+    ) -> Mapping[str, Any]:
+        rows = extract_result_rows(raw_payload)
+        if not rows:
+            return {}
+        want = target_order_id.strip()
+        candidates = [
+            row
+            for row in rows
+            if (
+                _clean_id(row.get("brokerOrderId"))
+                or _clean_id(row.get("orderNo"))
+                or _clean_id(row.get("norenordno"))
+                or ""
+            )
+            == want
+        ]
+        if not candidates:
+            return {}
+        if len(candidates) == 1:
+            return candidates[0]
+
+        def _rank(idx_row: tuple[int, Mapping[str, Any]]) -> tuple[int, Decimal, float, int]:
+            idx, item = idx_row
+            orig_q = to_decimal(
+                item.get("quantity") if item.get("quantity") is not None else item.get("qty"),
+                "0",
+            )
+            fill_q = to_decimal(
+                item.get("filledQuantity")
+                if item.get("filledQuantity") is not None
+                else (
+                    item.get("fillshares")
+                    if item.get("fillshares") is not None
+                    else item.get("flqty")
+                ),
+                "0",
+            )
+            raw_st = (
+                item.get("orderStatus")
+                if item.get("orderStatus") is not None
+                else item.get("status")
+            )
+            st = map_aliceblue_lifecycle_status(raw_st, filled_qty=fill_q, orig_qty=orig_q)
+            stage = (
+                3
+                if st in _TERMINAL_STATUSES
+                else (
+                    2
+                    if st == OrderLifecycleStatus.PARTIALLY_FILLED
+                    else (1 if st == OrderLifecycleStatus.OPEN else 0)
+                )
+            )
+            ts_raw = (
+                item.get("exchangeUpdateTime")
+                or item.get("brokerUpdateTime")
+                or item.get("orderTime")
+                or item.get("requestTime")
+            )
+            ts_epoch = parse_aliceblue_timestamp_utc(ts_raw).timestamp() if ts_raw else 0.0
+            return (stage, fill_q, ts_epoch, idx)
+
+        return max(enumerate(candidates), key=_rank)[1]
+
     def _send_place_order(
         self,
         grant: WriteAdmissionGrant,
@@ -825,6 +927,17 @@ class AliceBlueDirectWriteProvider:
                 "venue_extensions['allow_legacy_market_order']=True",
             )
 
+        coid = request.client_order_id or native_id.client_order_id
+        with self._lock:
+            dup_oid = self._order_id_by_acct_coid.get((native_id.account_id, coid))
+        if dup_oid is not None:
+            return self._reject(
+                grant,
+                native_id,
+                "DUPLICATE_CLIENT_ORDER_ID",
+                f"Duplicate client_order_id {coid!r} already tracked as order_id {dup_oid!r}",
+            )
+
         try:
             validate_aliceblue_quantity_unit(self.route, request)
             canon_sym = self._codec.to_canonical_symbol(request.symbol)
@@ -834,18 +947,38 @@ class AliceBlueDirectWriteProvider:
         spec = self._spec_resolver(canon_sym) if self._spec_resolver is not None else None
         try:
             qty_units, units_dec = resolve_order_quantity(request, spec)
-            coid = request.client_order_id or native_id.client_order_id
-            explicit_tag = (
-                str(ext.get("order_tag") or ext.get("tag")).strip()
-                if (ext.get("order_tag") is not None or ext.get("tag") is not None)
-                else None
+            raw_explicit_tag = (
+                ext.get("order_tag") if ext.get("order_tag") is not None else ext.get("tag")
             )
+            if isinstance(raw_explicit_tag, bool):
+                raise ContractError("[ALICEBLUE] order_tag must not be bool (EC984)")
+            explicit_tag = str(raw_explicit_tag) if raw_explicit_tag is not None else None
             tag_str = derive_aliceblue_order_tag(coid, explicit_tag=explicit_tag)
         except ContractError as exc:
+            err_text = str(exc)
             err_code = (
-                "EC954" if "EC954" in str(exc) else ("EC948" if "EC948" in str(exc) else "EC984")
+                "EC954"
+                if "EC954" in err_text
+                else (
+                    "EC948"
+                    if "EC948" in err_text
+                    else ("EC904" if "EC904" in err_text else "EC984")
+                )
             )
             return self._reject(grant, native_id, err_code, exc)
+
+        if (
+            spec is not None
+            and spec.min_qty is not None
+            and spec.min_qty > Decimal("0")
+            and Decimal(qty_units) < spec.min_qty
+        ):
+            return self._reject(
+                grant,
+                native_id,
+                "EC904",
+                f"Order quantity {qty_units} is below min_qty {spec.min_qty}",
+            )
 
         if request.order_type in {OrderType.LIMIT, OrderType.STOP_LIMIT}:
             if request.price is None:
@@ -898,6 +1031,12 @@ class AliceBlueDirectWriteProvider:
             ab_otype = "LIMIT"
             trig_px = Decimal("0")
 
+        sl_dir_err = self._validate_sl_trigger_direction(
+            request.side, ab_otype, request.price, trig_px
+        )
+        if sl_dir_err is not None:
+            return self._reject(grant, native_id, sl_dir_err[0], sl_dir_err[1])
+
         px_err = self._validate_price_against_spec(
             request.price if ab_otype in {"LIMIT", "SL"} else None,
             trig_px if trig_px > Decimal("0") else None,
@@ -910,6 +1049,13 @@ class AliceBlueDirectWriteProvider:
             disc_qty = _parse_disclosed_qty(ext.get("disclosed_quantity", 0))
         except ContractError as exc:
             return self._reject(grant, native_id, "EC981", exc)
+        if disc_qty > 0 and disc_qty >= qty_units:
+            return self._reject(
+                grant,
+                native_id,
+                "EC089",
+                f"disclosedQuantity ({disc_qty}) must be strictly less than quantity ({qty_units})",
+            )
 
         validity = "IOC" if request.time_in_force == TimeInForce.IOC else "DAY"
         product = str(ext.get("product") or "LONGTERM").strip().upper()
@@ -1018,6 +1164,14 @@ class AliceBlueDirectWriteProvider:
         native_id: NativeOrderIdentity,
         request: AmendOrderRequest,
     ) -> WriteOutcome:
+        if request.quantity_unit not in {None, "shares", "lots"}:
+            return self._reject(
+                grant,
+                native_id,
+                "EC980",
+                f"Unsupported quantity_unit {request.quantity_unit!r} for Aliceblue amend_order",
+            )
+
         explicit_oid = _clean_id(request.order_id)
         mapped_oid = (
             self.lookup_venue_order_id(request.client_order_id, account_id=native_id.account_id)
@@ -1068,18 +1222,110 @@ class AliceBlueDirectWriteProvider:
         ext = request.venue_extensions
 
         remote_row: Mapping[str, Any] = {}
-        if prior is None and (
-            request.new_price is None
-            or request.new_quantity is None
-            or ext.get("sl_trigger_price") is None
-        ):
+        if prior is None:
             try:
                 hist_resp = self._feed.get_order_history(target_oid, symbol=canon_sym)
                 hist_raw = hist_resp.get_input_data()
                 if is_aliceblue_payload_success(hist_raw):
-                    remote_row = extract_aliceblue_order_row(hist_raw, target_order_id=target_oid)
+                    remote_row = self._select_authoritative_remote_row(
+                        hist_raw, target_order_id=target_oid
+                    )
             except Exception:
                 remote_row = {}
+
+        remote_filled = Decimal("0")
+        remote_side: OrderSide | None = None
+        if remote_row:
+            raw_remote_cid = (
+                remote_row.get("clientId") or remote_row.get("actid") or remote_row.get("userId")
+            )
+            remote_cid = _clean_id(raw_remote_cid)
+            expected_cid = _clean_id(self._feed.user_id) or _clean_id(native_id.account_id)
+            if (
+                remote_cid is not None
+                and expected_cid is not None
+                and remote_cid.upper() != expected_cid.upper()
+            ):
+                return self._reject(
+                    grant,
+                    native_id,
+                    "ORDER_ACCOUNT_MISMATCH",
+                    f"Remote order {target_oid} belongs to {remote_cid!r}, not {expected_cid!r}",
+                )
+
+            rem_exch = str(remote_row.get("exchange") or remote_row.get("exch") or "").strip()
+            rem_inst = clean_token_id(
+                remote_row.get("instrumentId")
+                if remote_row.get("instrumentId") is not None
+                else remote_row.get("token")
+            )
+            if rem_exch and rem_inst is not None:
+                try:
+                    rem_canon = self._codec.to_canonical_symbol(f"{rem_exch}:{rem_inst}")
+                except ContractError:
+                    rem_canon = ""
+                if rem_canon and rem_canon != canon_sym:
+                    return self._reject(
+                        grant,
+                        native_id,
+                        "ORDER_SYMBOL_MISMATCH",
+                        f"Amend symbol {canon_sym!r} != remote order symbol {rem_canon!r}",
+                    )
+
+            remote_orig = to_decimal(
+                remote_row.get("quantity")
+                if remote_row.get("quantity") is not None
+                else remote_row.get("qty"),
+                "0",
+            )
+            remote_filled = to_decimal(
+                remote_row.get("filledQuantity")
+                if remote_row.get("filledQuantity") is not None
+                else (
+                    remote_row.get("fillshares")
+                    if remote_row.get("fillshares") is not None
+                    else remote_row.get("flqty")
+                ),
+                "0",
+            )
+            raw_rem_status = (
+                remote_row.get("orderStatus")
+                if remote_row.get("orderStatus") is not None
+                else (
+                    remote_row.get("status")
+                    if str(remote_row.get("status") or "").strip().upper()
+                    not in {"", "OK", "SUCCESS"}
+                    else None
+                )
+            )
+            if raw_rem_status is not None:
+                rem_status = map_aliceblue_lifecycle_status(
+                    raw_rem_status,
+                    filled_qty=remote_filled,
+                    orig_qty=remote_orig,
+                )
+                if rem_status in _TERMINAL_STATUSES:
+                    return self._reject(
+                        grant,
+                        native_id,
+                        "EC993",
+                        f"Order {target_oid} is already {rem_status.value} and cannot be modified",
+                    )
+
+            rem_side_raw = (
+                str(
+                    remote_row.get("transactionType")
+                    or remote_row.get("transType")
+                    or remote_row.get("trantype")
+                    or ""
+                )
+                .strip()
+                .upper()
+            )
+            if rem_side_raw in {"BUY", "B"}:
+                remote_side = OrderSide.BUY
+            elif rem_side_raw in {"SELL", "S"}:
+                remote_side = OrderSide.SELL
 
         otype = (
             str(
@@ -1157,13 +1403,33 @@ class AliceBlueDirectWriteProvider:
                 f"'slTriggerPrice' is required and must be > 0 for {otype} amend_order",
             )
 
-        eff_qty = (
-            request.new_quantity
-            if request.new_quantity is not None
-            else (
-                prior.quantity if prior is not None else to_decimal(remote_row.get("quantity"), "0")
+        known_side = prior.side if prior is not None else remote_side
+        sl_dir_err = self._validate_sl_trigger_direction(known_side, otype, eff_price, eff_trig)
+        if sl_dir_err is not None:
+            return self._reject(grant, native_id, sl_dir_err[0], sl_dir_err[1])
+
+        # CRITICAL unit-coupling invariant: bind quantity strictly to the unit of its source
+        # so price-only amends never multiply remote/reconciled shares by lot_size (50x explosion)
+        # and never treat a `lots` prior.quantity as raw shares.
+        if request.new_quantity is not None:
+            eff_qty = request.new_quantity
+            q_unit: QuantityUnit = (
+                request.quantity_unit
+                if request.quantity_unit is not None
+                else (prior.quantity_unit if prior is not None else "shares")
             )
-        )
+        elif prior is not None:
+            eff_qty = prior.quantity
+            q_unit = prior.quantity_unit
+        else:
+            raw_rem_qty = (
+                remote_row.get("quantity")
+                if remote_row.get("quantity") is not None
+                else remote_row.get("qty")
+            )
+            eff_qty = to_decimal(raw_rem_qty, "0")
+            q_unit = "shares"
+
         if eff_qty <= Decimal("0") or eff_qty != eff_qty.to_integral_value():
             return self._reject(
                 grant,
@@ -1176,11 +1442,6 @@ class AliceBlueDirectWriteProvider:
         lot_size = (
             spec.lot_size if (spec is not None and spec.lot_size > Decimal("0")) else Decimal("1")
         )
-        q_unit: QuantityUnit = (
-            request.quantity_unit
-            if request.quantity_unit is not None
-            else (prior.quantity_unit if prior is not None else "shares")
-        )
         if q_unit == "lots":
             units_qty = int(eff_qty * lot_size)
         else:
@@ -1192,6 +1453,19 @@ class AliceBlueDirectWriteProvider:
                     f"Amended quantity {eff_qty} is not a multiple of lot size {lot_size}",
                 )
             units_qty = int(eff_qty)
+
+        if (
+            spec is not None
+            and spec.min_qty is not None
+            and spec.min_qty > Decimal("0")
+            and Decimal(units_qty) < spec.min_qty
+        ):
+            return self._reject(
+                grant,
+                native_id,
+                "EC904",
+                f"Amended quantity {units_qty} is below min_qty {spec.min_qty}",
+            )
 
         max_qty = (
             spec.max_qty
@@ -1219,6 +1493,13 @@ class AliceBlueDirectWriteProvider:
                     "AMEND_BELOW_FILLED_QTY",
                     f"Amended quantity {units_qty} < already filled {prior_filled_units}",
                 )
+        elif prior is None and remote_filled > Decimal("0") and Decimal(units_qty) < remote_filled:
+            return self._reject(
+                grant,
+                native_id,
+                "AMEND_BELOW_FILLED_QTY",
+                f"Amended quantity {units_qty} < remote filled quantity {remote_filled}",
+            )
 
         px_err = self._validate_price_against_spec(
             eff_price if otype in {"LIMIT", "SL"} else None,
@@ -1232,6 +1513,13 @@ class AliceBlueDirectWriteProvider:
             disc_qty = _parse_disclosed_qty(ext.get("disclosed_quantity", 0))
         except ContractError as exc:
             return self._reject(grant, native_id, "EC981", exc)
+        if disc_qty > 0 and disc_qty >= units_qty:
+            return self._reject(
+                grant,
+                native_id,
+                "EC089",
+                f"disclosedQuantity ({disc_qty}) must be strictly less than quantity ({units_qty})",
+            )
 
         validity = (
             str(
@@ -1295,6 +1583,7 @@ class AliceBlueDirectWriteProvider:
         coid_out = (
             request.client_order_id
             or (prior.client_order_id if prior is not None else None)
+            or _clean_id(remote_row.get("orderTag"))
             or self.lookup_client_order_id(target_oid)
         )
         strat_out = (
@@ -1311,7 +1600,11 @@ class AliceBlueDirectWriteProvider:
             fallback_order_id=target_oid,
             client_order_id=coid_out,
             strategy_id=strat_out,
-            fallback_side=prior.side if prior is not None else OrderSide.BUY,
+            fallback_side=(
+                prior.side
+                if prior is not None
+                else (remote_side if remote_side is not None else OrderSide.BUY)
+            ),
             fallback_order_type=_map_order_type(
                 otype, prior.order_type if prior is not None else OrderType.LIMIT
             ),
@@ -1319,7 +1612,7 @@ class AliceBlueDirectWriteProvider:
             fallback_quantity_unit=q_unit,
             fallback_price=eff_price,
             fallback_stop_price=eff_trig if eff_trig > Decimal("0") else None,
-            fallback_filled_qty=prior.filled_quantity if prior is not None else Decimal("0"),
+            fallback_filled_qty=(prior.filled_quantity if prior is not None else remote_filled),
             fallback_avg_fill_price=prior.avg_fill_price if prior is not None else None,
             position_effect=prior.position_effect if prior is not None else PositionEffect.AUTO,
             force_status=prior.status if prior is not None else OrderLifecycleStatus.OPEN,
