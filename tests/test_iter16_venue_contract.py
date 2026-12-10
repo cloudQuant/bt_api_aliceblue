@@ -333,3 +333,96 @@ class TestAliceBlueVenueContractSuite(BaseVenueContractSuite):
         assert rel_text.count("persist-credentials: false") >= 4
         assert "publish_target" in rel_text
         assert "https://test.pypi.org/legacy/" in rel_text
+
+    def test_ocr02_error_context_redaction_raw_decode_and_batch_tuple_nested_errors(self) -> None:
+        from bt_api_base.exceptions import RequestFailedError
+
+        from bt_api_aliceblue.errors import (
+            extract_aliceblue_error_from_exception,
+            is_aliceblue_payload_success,
+            redact_aliceblue_value,
+        )
+        from tests.conftest import DEMO_USER_SESSION
+
+        # 1. redact_aliceblue_value & AliceBlueErrorTranslator.translate MUST scrub Aliceblue
+        #    secrets (including checksum, appCode, userSession, orderToken, and bare JWTs)
+        leaked_err = {
+            "status": "Not_ok",
+            "errorCode": "EC087",
+            "message": f"Session Expired for {DEMO_USER_SESSION}",
+            "userSession": DEMO_USER_SESSION,
+            "checksum": "a" * 64,
+            "appCode": "secret_app_code_123",
+            "result": [{"token": "22", "orderToken": "secret_order_tok_99"}],
+        }
+        redacted_direct = redact_aliceblue_value(leaked_err)
+        assert redacted_direct["userSession"] == "***REDACTED***"
+        assert redacted_direct["checksum"] == "***REDACTED***"
+        assert redacted_direct["appCode"] == "***REDACTED***"
+        assert redacted_direct["result"][0]["orderToken"] == "***REDACTED***"
+        assert redacted_direct["result"][0]["token"] == "22"
+
+        unified = AliceBlueErrorTranslator.translate(leaked_err)
+        assert unified is not None
+        assert DEMO_USER_SESSION not in unified.message
+        assert DEMO_USER_SESSION not in (unified.original_error or "")
+        raw_ctx = unified.context["raw_response"]
+        assert DEMO_USER_SESSION not in str(raw_ctx)
+        assert ("a" * 64) not in str(raw_ctx)
+        assert "secret_app_code_123" not in str(raw_ctx)
+        assert "secret_order_tok_99" not in str(raw_ctx)
+
+        # Even without generic `session`/`token` keys, Aliceblue `checksum` & `appCode` are scrubbed
+        ab_only_err = {
+            "status": "Not_ok",
+            "errorCode": "EC913",
+            "checksum": "f" * 64,
+            "appCode": "aliceblue_app_code_xyz",
+        }
+        unified_ab = AliceBlueErrorTranslator.translate(ab_only_err)
+        assert unified_ab is not None
+        assert unified_ab.context["raw_response"]["checksum"] == "***REDACTED***"
+        assert unified_ab.context["raw_response"]["appCode"] == "***REDACTED***"
+
+        # 2. extract_aliceblue_error_from_exception extracts JSON even with trailing text
+        exc = RequestFailedError(
+            venue="ALICEBLUE",
+            status_code=400,
+            message=(
+                'HTTP 400 Bad Request: {"status": "Not_ok", "errorCode": "EC912", '
+                '"message": "Failed to place the order."} (attempt=1, host=sandbox)'
+            ),
+        )
+        extracted = extract_aliceblue_error_from_exception(exc, wire_entered=True)
+        assert extracted is not None
+        assert extracted.code == "EC912"
+        assert extracted.definite_reject is True
+
+        # 3. Frozen tuple `result`, dict `result`, and batch 2nd-element failure detected
+        batch_fail = {
+            "status": "Ok",
+            "result": (
+                {"brokerOrderId": "1001", "status": "Ok"},
+                {"status": "Not_ok", "errorCode": "EC954", "message": "Lot size mismatch"},
+            ),
+        }
+        assert is_aliceblue_payload_success(batch_fail) is False
+        cls_batch = classify_aliceblue_error(batch_fail)
+        assert cls_batch is not None
+        assert cls_batch.code == "EC954"
+
+        dict_fail = {
+            "status": "Ok",
+            "result": {"status": "Not_ok", "errorCode": "EC912", "emsg": "Inner dict failure"},
+        }
+        assert is_aliceblue_payload_success(dict_fail) is False
+        cls_dict = classify_aliceblue_error(dict_fail)
+        assert cls_dict is not None
+        assert cls_dict.code == "EC912"
+
+        # 4. http_status=True (bool) is not misread as HTTP status 1
+        bool_status_err = AliceBlueErrorTranslator.translate(
+            {"status": "Not_ok", "http_status": True, "message": "Unknown error"}
+        )
+        assert bool_status_err is not None
+        assert bool_status_err.code == UnifiedErrorCode.API_ERROR

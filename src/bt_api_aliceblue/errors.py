@@ -29,7 +29,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, ClassVar
 
@@ -51,17 +51,43 @@ __all__ = [
     "is_aliceblue_empty_result",
     "is_aliceblue_payload_success",
     "redact_aliceblue_sensitive_data",
+    "redact_aliceblue_value",
 ]
 
 _EC_CODE_IN_TEXT_RE = re.compile(r"\b(EC[0-9]{3})\b", re.IGNORECASE)
 _SENSITIVE_FIELD_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(
-        r"(?i)(authorization|usersession|susertoken|ordertoken|checksum|apisecret|authcode|appcode)"
+        r"(?i)(authorization|usersession|user_session|susertoken|ordertoken|order_token|"
+        r"checksum|apisecret|api_secret|authcode|auth_code|appcode|app_code)"
         r"([\"'\s:=]+(?:bearer\s+)?)([^\s\"',}&]+)"
     ),
     re.compile(r"(?i)(\bbearer)(\s+)([A-Za-z0-9._~+/=-]{8,})"),
     re.compile(r"()()(\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,})"),
 )
+_SENSITIVE_MAPPING_KEYS: frozenset[str] = frozenset(
+    {
+        "authorization",
+        "usersession",
+        "user_session",
+        "susertoken",
+        "ordertoken",
+        "order_token",
+        "checksum",
+        "apisecret",
+        "api_secret",
+        "authcode",
+        "auth_code",
+        "appcode",
+        "app_code",
+        "api_key",
+        "apikey",
+        "access_token",
+        "accesstoken",
+        "refresh_token",
+        "secret",
+    }
+)
+_JSON_DECODER = json.JSONDecoder()
 
 # Official Aliceblue Error Code table -> (UnifiedErrorCode | None, official description)
 ALICEBLUE_ERROR_MAP: dict[str, tuple[UnifiedErrorCode | None, str]] = {
@@ -376,8 +402,34 @@ def redact_aliceblue_sensitive_data(text: str, binding: CredentialBinding | None
     return scrubbed
 
 
+def redact_aliceblue_value(value: Any, binding: CredentialBinding | None = None) -> Any:
+    """Recursively scrub secrets/tokens inside error payload dicts, lists, and tuples."""
+    if isinstance(value, Mapping):
+        cleaned: dict[str, Any] = {}
+        for k, v in value.items():
+            key_str = str(k)
+            if key_str.strip().lower() in _SENSITIVE_MAPPING_KEYS:
+                cleaned[key_str] = "***REDACTED***" if v not in (None, "") else v
+            else:
+                cleaned[key_str] = redact_aliceblue_value(v, binding)
+        return cleaned
+    if isinstance(value, Sequence) and not isinstance(value, str | bytes | bytearray):
+        return [redact_aliceblue_value(item, binding) for item in value]
+    if isinstance(value, str):
+        return redact_aliceblue_sensitive_data(value, binding)
+    return value
+
+
+def _iter_nested_result_mappings(res: Any) -> Sequence[Mapping[str, Any]]:
+    if isinstance(res, Mapping):
+        return (res,)
+    if isinstance(res, Sequence) and not isinstance(res, str | bytes | bytearray):
+        return tuple(item for item in res if isinstance(item, Mapping))
+    return ()
+
+
 def _is_nested_row_failure(row: Mapping[str, Any]) -> bool:
-    """Return True if an inner `result[0]` item carries an error status or `ECxxx` code."""
+    """Return True if an inner `result` item carries an error status or `ECxxx` code."""
     inner_code = str(
         row.get("errorCode")
         or row.get("errorcode")
@@ -408,13 +460,8 @@ def is_aliceblue_payload_success(payload: Any) -> bool:
     if raw_err_code and raw_err_code.upper() not in {"", "0", "200", "OK"}:
         return False
 
-    res = payload.get("result")
-    if (
-        isinstance(res, list)
-        and res
-        and isinstance(res[0], Mapping)
-        and _is_nested_row_failure(res[0])
-    ):
+    nested_rows = _iter_nested_result_mappings(payload.get("result"))
+    if any(_is_nested_row_failure(item) for item in nested_rows):
         return False
 
     if "status" in payload and payload.get("status") is not None:
@@ -456,15 +503,31 @@ def extract_aliceblue_code_and_message(payload: Mapping[str, Any]) -> tuple[str,
         or ""
     ).strip()
 
-    # Check nested `result: [{"status": ..., "message": ..., "emsg": ...}]`
-    res = payload.get("result")
-    if isinstance(res, list) and res and isinstance(res[0], Mapping):
-        first = res[0]
+    nested_rows = _iter_nested_result_mappings(payload.get("result"))
+    target_inner: Mapping[str, Any] | None = next(
+        (item for item in nested_rows if _is_nested_row_failure(item)),
+        nested_rows[0] if nested_rows else None,
+    )
+    if target_inner is not None:
         if not raw_code:
-            raw_code = str(first.get("errorCode") or first.get("code") or "").strip().upper()
-        if not msg or msg.lower() in {"not_ok", "error", "failed"}:
+            raw_code = (
+                str(
+                    target_inner.get("errorCode")
+                    or target_inner.get("errorcode")
+                    or target_inner.get("error_code")
+                    or target_inner.get("code")
+                    or ""
+                )
+                .strip()
+                .upper()
+            )
+        if not msg or msg.lower() in {"ok", "success", "not_ok", "error", "failed"}:
             inner_msg = str(
-                first.get("emsg") or first.get("reason") or first.get("message") or ""
+                target_inner.get("emsg")
+                or target_inner.get("reason")
+                or target_inner.get("infoMessage")
+                or target_inner.get("message")
+                or ""
             ).strip()
             if inner_msg:
                 msg = inner_msg
@@ -483,7 +546,11 @@ def is_aliceblue_empty_result(payload: Any) -> bool:
         return False
     if is_aliceblue_payload_success(payload):
         res = payload.get("result")
-        return isinstance(res, list) and len(res) == 0
+        return (
+            isinstance(res, Sequence)
+            and not isinstance(res, str | bytes | bytearray)
+            and len(res) == 0
+        )
     code, msg = extract_aliceblue_code_and_message(payload)
     if code in EMPTY_RESULT_ALICEBLUE_CODES:
         return True
@@ -519,7 +586,13 @@ class AliceBlueErrorTranslator(DeclarativeErrorTranslator):
     normalize_code_to_str: ClassVar[bool] = True
 
     @classmethod
-    def translate(cls, raw_error: dict[str, Any], venue: str = "ALICEBLUE") -> UnifiedError | None:
+    def translate(
+        cls,
+        raw_error: dict[str, Any],
+        venue: str = "ALICEBLUE",
+        *,
+        binding: CredentialBinding | None = None,
+    ) -> UnifiedError | None:
         if not isinstance(raw_error, Mapping):
             return UnifiedError(
                 code=UnifiedErrorCode.INTERNAL_ERROR,
@@ -537,21 +610,31 @@ class AliceBlueErrorTranslator(DeclarativeErrorTranslator):
             and "http_status" not in raw_error
             and "status" not in raw_error
             and "stat" not in raw_error
-            and any(isinstance(v, list) and str(k).isupper() for k, v in raw_error.items())
+            and any(
+                isinstance(v, Sequence)
+                and not isinstance(v, str | bytes | bytearray)
+                and str(k).isupper()
+                for k, v in raw_error.items()
+            )
         ):
             return None
+
+        safe_ctx = {"raw_response": redact_aliceblue_value(dict(raw_error), binding)}
 
         if raw_code and raw_code in cls.ERROR_MAP:
             unified_code, default_msg = cls.ERROR_MAP[raw_code]
             if unified_code is None:
                 return None
+            eff_msg = redact_aliceblue_sensitive_data(msg or default_msg, binding)
             return UnifiedError(
                 code=unified_code,
                 category=cls._get_category(unified_code),
                 venue=venue,
-                message=msg or default_msg,
-                original_error=f"{raw_code}: {msg or default_msg}",
-                context={"raw_response": dict(raw_error)},
+                message=eff_msg,
+                original_error=redact_aliceblue_sensitive_data(
+                    f"{raw_code}: {msg or default_msg}", binding
+                ),
+                context=safe_ctx,
             )
 
         msg_lower = msg.lower()
@@ -584,19 +667,26 @@ class AliceBlueErrorTranslator(DeclarativeErrorTranslator):
             inferred = UnifiedErrorCode.PRECISION_ERROR
         else:
             http_status = raw_error.get("http_status")
-            if isinstance(http_status, int) and http_status in cls.HTTP_STATUS_MAP:
+            if (
+                isinstance(http_status, int)
+                and not isinstance(http_status, bool)
+                and http_status in cls.HTTP_STATUS_MAP
+            ):
                 inferred, default_http_msg = cls.HTTP_STATUS_MAP[http_status]
                 msg = msg or default_http_msg
             else:
                 inferred = UnifiedErrorCode.API_ERROR
 
+        safe_msg = redact_aliceblue_sensitive_data(msg or "Aliceblue API error", binding)
         return UnifiedError(
             code=inferred,
             category=cls._get_category(inferred),
             venue=venue,
-            message=msg or "Aliceblue API error",
-            original_error=f"{raw_code or 'ALICEBLUE_ERR'}: {msg}",
-            context={"raw_response": dict(raw_error)},
+            message=safe_msg,
+            original_error=redact_aliceblue_sensitive_data(
+                f"{raw_code or 'ALICEBLUE_ERR'}: {msg}", binding
+            ),
+            context=safe_ctx,
         )
 
 
@@ -608,7 +698,7 @@ def classify_aliceblue_error(
     """Classify a failed Aliceblue payload into `definite_reject` vs `execution_unknown`."""
     if not isinstance(payload, Mapping) or is_aliceblue_payload_success(payload):
         return None
-    translated = AliceBlueErrorTranslator.translate(dict(payload), "ALICEBLUE")
+    translated = AliceBlueErrorTranslator.translate(dict(payload), "ALICEBLUE", binding=binding)
     if translated is None:
         return None
     raw_code, msg = extract_aliceblue_code_and_message(payload)
@@ -652,18 +742,23 @@ def extract_aliceblue_error_from_exception(
     binding: CredentialBinding | None = None,
     wire_entered: bool = False,
 ) -> AliceBlueClassifiedError | None:
-    """Parse JSON body embedded in `RequestFailedError` when Aliceblue returns HTTP 4xx/5xx."""
+    """Parse JSON body embedded in `RequestFailedError` even when followed by trailing text."""
     raw_text = str(exc).strip()
-    idx = raw_text.find("{")
-    if idx >= 0:
+    search_pos = 0
+    while True:
+        idx = raw_text.find("{", search_pos)
+        if idx < 0:
+            break
         try:
-            parsed = json.loads(raw_text[idx:])
+            parsed, _end = _JSON_DECODER.raw_decode(raw_text, idx)
         except Exception:
             parsed = None
         if isinstance(parsed, Mapping):
             classified = classify_aliceblue_error(parsed, binding=binding)
             if classified is not None:
                 return classified
+        search_pos = idx + 1
+
     sc = getattr(exc, "status_code", None)
     if not wire_entered and sc in {401, 403}:
         return AliceBlueClassifiedError(
