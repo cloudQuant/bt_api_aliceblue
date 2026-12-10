@@ -472,6 +472,98 @@ class AliceBluePaperExecutionMixin:
             return f_ord, f_fill
         return order, None
 
+    def _mark_paper_positions_to_market_locked(
+        self,
+        canon_symbol: str,
+        ticker: TickerSnapshot,
+    ) -> None:
+        mark_px: Decimal | None = ticker.last_price
+        if mark_px is None or mark_px <= Decimal("0"):
+            if (
+                ticker.bid_price is not None
+                and ticker.ask_price is not None
+                and ticker.bid_price > Decimal("0")
+                and ticker.ask_price > Decimal("0")
+            ):
+                mark_px = (ticker.bid_price + ticker.ask_price) / Decimal("2")
+            else:
+                mark_px = ticker.bid_price or ticker.ask_price
+        if mark_px is None or mark_px <= Decimal("0"):
+            return
+
+        spec = self.get_instrument_spec(canon_symbol)
+        for pos_key, pos in list(self._paper_positions.items()):
+            if pos.symbol != canon_symbol or pos.quantity <= Decimal("0"):
+                continue
+            units = self._to_paper_units(pos.quantity, pos.quantity_unit, spec)
+            entry = pos.avg_entry_price
+            unrl = pos.unrealized_pnl
+            if entry is not None and entry > Decimal("0"):
+                raw_unrl = (
+                    (entry - mark_px) * units
+                    if pos.position_side == "SHORT"
+                    else (mark_px - entry) * units
+                )
+                unrl = raw_unrl.quantize(Decimal("0.01"))
+            self._paper_positions[pos_key] = PositionSnapshot(
+                route=pos.route,
+                account_id=pos.account_id,
+                symbol=pos.symbol,
+                position_side=pos.position_side,
+                quantity=pos.quantity,
+                quantity_unit=pos.quantity_unit,
+                avg_entry_price=pos.avg_entry_price,
+                mark_price=mark_px,
+                unrealized_pnl=unrl,
+                strategy_id=pos.strategy_id,
+                observed_at_utc=ticker.observed_at_utc,
+                venue_extensions=dict(pos.venue_extensions),
+            )
+
+    def _compute_paper_equity_adjustment_locked(
+        self,
+        account_id: str,
+    ) -> tuple[Decimal, Decimal]:
+        equity_adj = Decimal("0")
+        total_unrl = Decimal("0")
+        for pos in self._paper_positions.values():
+            if pos.account_id != account_id or pos.quantity <= Decimal("0"):
+                continue
+            spec = self.get_instrument_spec(pos.symbol)
+            units = self._to_paper_units(pos.quantity, pos.quantity_unit, spec)
+            mark = (
+                pos.mark_price
+                if (pos.mark_price is not None and pos.mark_price > Decimal("0"))
+                else (
+                    pos.avg_entry_price
+                    if (pos.avg_entry_price is not None and pos.avg_entry_price > Decimal("0"))
+                    else self._paper_reference_price_locked(pos.symbol)
+                )
+            )
+            entry = (
+                pos.avg_entry_price
+                if (pos.avg_entry_price is not None and pos.avg_entry_price > Decimal("0"))
+                else mark
+            )
+            if pos.position_side == "SHORT":
+                pos_unrl = (
+                    pos.unrealized_pnl
+                    if pos.unrealized_pnl is not None
+                    else ((entry - mark) * units).quantize(Decimal("0.01"))
+                )
+                equity_adj += pos_unrl
+                total_unrl += pos_unrl
+            else:
+                mkt_val = (mark * units).quantize(Decimal("0.01"))
+                pos_unrl = (
+                    pos.unrealized_pnl
+                    if pos.unrealized_pnl is not None
+                    else ((mark - entry) * units).quantize(Decimal("0.01"))
+                )
+                equity_adj += mkt_val
+                total_unrl += pos_unrl
+        return equity_adj, total_unrl
+
     def _match_resting_paper_orders_locked(
         self,
         canon_symbol: str,
@@ -763,6 +855,27 @@ class AliceBluePaperExecutionMixin:
                 else existing.quantity_unit
             )
             new_px = request.new_price if request.new_price is not None else existing.price
+            if existing.order_type in {OrderType.LIMIT, OrderType.STOP_LIMIT}:
+                if new_px is None:
+                    return WriteOutcome(
+                        status=WriteStatus.DEFINITE_REJECT,
+                        intent_id=grant.intent_id,
+                        route=self.descriptor.route_key,
+                        native_identity=native_id,
+                        error_code="EC950",
+                        error_message=f"{existing.order_type.value} amend requires price > 0",
+                    )
+                if new_px <= Decimal("0"):
+                    return WriteOutcome(
+                        status=WriteStatus.DEFINITE_REJECT,
+                        intent_id=grant.intent_id,
+                        route=self.descriptor.route_key,
+                        native_identity=native_id,
+                        error_code="EC958",
+                        error_message=(
+                            f"{existing.order_type.value} amend price must be > 0 ({new_px})"
+                        ),
+                    )
             new_qty = (
                 request.new_quantity if request.new_quantity is not None else existing.quantity
             )

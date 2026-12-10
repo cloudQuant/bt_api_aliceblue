@@ -610,6 +610,7 @@ class AliceBlueLiveRouteDriver(AliceBluePaperExecutionMixin):
             self._cache_put_locked(self._tickers, canon, normalized)
             if self._active_backend == "local_paper":
                 matched = self._match_resting_paper_orders_locked(canon, normalized)
+                self._mark_paper_positions_to_market_locked(canon, normalized)
         self._emit_event(strategy_scope=None, payload=normalized, allow_coalesce=True)
         for scope, ev in matched:
             self._emit_event(strategy_scope=scope, payload=ev, allow_coalesce=False)
@@ -645,6 +646,14 @@ class AliceBlueLiveRouteDriver(AliceBluePaperExecutionMixin):
     def seed_positions(self, positions: Sequence[PositionSnapshot]) -> None:
         with self._lock:
             self._paper_positions.clear()
+            collat_map = self._get_short_collateral_map_locked()
+            collat_map.clear()
+            order_locked_by_acct: dict[str, Decimal] = {}
+            for locked_acct, locked_amt in self._paper_locked_by_oid.values():
+                order_locked_by_acct[locked_acct] = (
+                    order_locked_by_acct.get(locked_acct, Decimal("0")) + locked_amt
+                )
+            rem_locked_by_acct: dict[str, Decimal] = {}
             for p in positions:
                 acct = p.account_id or self._account_id
                 canon = self.canonical_symbol(p.symbol)
@@ -662,6 +671,25 @@ class AliceBlueLiveRouteDriver(AliceBluePaperExecutionMixin):
                     observed_at_utc=p.observed_at_utc,
                     venue_extensions=dict(p.venue_extensions),
                 )
+                if p.position_side == "SHORT" and p.quantity > Decimal("0"):
+                    if acct not in rem_locked_by_acct:
+                        bal = self._ensure_paper_account_locked(acct)
+                        rem_locked_by_acct[acct] = max(
+                            Decimal("0"),
+                            bal["locked"] - order_locked_by_acct.get(acct, Decimal("0")),
+                        )
+                    spec = self.get_instrument_spec(canon)
+                    units = self._to_paper_units(p.quantity, p.quantity_unit, spec)
+                    entry = (
+                        p.avg_entry_price
+                        or p.mark_price
+                        or self._paper_reference_price_locked(canon)
+                    )
+                    desired = (entry * units).quantize(Decimal("0.01"))
+                    alloc = min(rem_locked_by_acct[acct], desired)
+                    if alloc > Decimal("0"):
+                        collat_map[(acct, canon)] = alloc
+                        rem_locked_by_acct[acct] -= alloc
 
     # ------------------------------------------------------------------
     # DirectWriteProviderPort (4 methods)
@@ -1013,15 +1041,31 @@ class AliceBlueLiveRouteDriver(AliceBluePaperExecutionMixin):
 
     def get_account_summary(self, account_id: str) -> AccountSummary:
         self._ensure_open()
-        balances = self.fetch_balances(account_id)
-        inr = balances[0]
         ext: dict[str, Any] = {
             "exchange": "ALICEBLUE",
             "environment": self._environment,
             "execution_backend": self._active_backend,
         }
         if self._active_backend == "local_paper":
+            with self._lock:
+                bal = self._ensure_paper_account_locked(account_id)
+                free = bal["free"]
+                locked = bal["locked"]
+                equity_adj, total_unrl = self._compute_paper_equity_adjustment_locked(account_id)
             ext["simulated"] = True
+            ext["unrealized_pnl"] = str(total_unrl)
+            return AccountSummary(
+                route=self.descriptor.route_key,
+                account_id=account_id,
+                valuation_currency="INR",
+                equity=free + locked + equity_adj,
+                available_margin=free,
+                used_margin=locked,
+                observed_at_utc=datetime.now(UTC),
+                venue_extensions=ext,
+            )
+        balances = self.fetch_balances(account_id)
+        inr = balances[0]
         return AccountSummary(
             route=self.descriptor.route_key,
             account_id=account_id,

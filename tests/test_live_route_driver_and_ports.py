@@ -11,6 +11,7 @@ import pytest
 from bt_api_base.contracts.errors import CapabilityNotSupportedError, ContractError
 from bt_api_base.contracts.models import (
     AmendOrderRequest,
+    BalanceSnapshot,
     CancelOrderRequest,
     OrderBookSnapshot,
     OrderLifecycleStatus,
@@ -18,6 +19,7 @@ from bt_api_base.contracts.models import (
     OrderSide,
     OrderSnapshot,
     OrderType,
+    PositionSnapshot,
     TickerSnapshot,
 )
 from bt_api_base.contracts.write_safety import WriteAdmissionGrant, WriteStatus
@@ -57,9 +59,10 @@ def _issue_driver_grant(
     *,
     intent_id: str,
     client_order_id: str,
+    account_id: str = DEMO_USER_ID,
 ) -> WriteAdmissionGrant:
     native_id = driver.reserve_native_identity(
-        account_id=DEMO_USER_ID,
+        account_id=account_id,
         client_order_id=client_order_id,
     )
     return WriteAdmissionGrant(
@@ -1056,3 +1059,179 @@ def test_bhs07_ws_4mib_frame_cap_cold_delta_crossed_book_gap_unsubscribe_and_ord
         )
         assert c_out.status == WriteStatus.DEFINITE_REJECT
         assert c_out.error_code == "EC997"
+
+
+def test_ocr06_paper_equity_conservation_mtm_zero_amend_guard_and_seeded_short_collateral() -> None:
+    manifest = build_manifest()
+    desc = manifest.routes["ALICEBLUE___STK"]
+    rc = _StubRouteConfig(
+        account_id="paper-ocr06",
+        environment="paper",
+        write_enabled=True,
+        options={"initial_equity_inr": "1000000"},
+    )
+    with AliceBlueLiveRouteDriver(manifest=manifest, descriptor=desc, route_config=rc) as driver:
+        # 1. Zero / negative new_price on paper amend MUST be DEFINITE_REJECT (EC958)
+        g_rest = _issue_driver_grant(
+            driver, account_id="paper-ocr06", intent_id="o6-1", client_order_id="o6-rest-1"
+        )
+        out_rest = driver.send_single_write(
+            g_rest,
+            "place_order",
+            OrderRequest(
+                symbol="NSE:22",
+                side=OrderSide.BUY,
+                order_type=OrderType.LIMIT,
+                quantity=Decimal("10"),
+                quantity_unit="shares",
+                price=Decimal("1300.00"),
+                client_order_id="o6-rest-1",
+            ),
+        )
+        assert out_rest.status == WriteStatus.SENT
+
+        for bad_px in (Decimal("0"), Decimal("-100.00")):
+            g_bad = _issue_driver_grant(
+                driver,
+                account_id="paper-ocr06",
+                intent_id=f"o6-bad-{bad_px}",
+                client_order_id=f"o6-bad-{bad_px}",
+            )
+            out_bad = driver.send_single_write(
+                g_bad,
+                "amend_order",
+                AmendOrderRequest(
+                    symbol="NSE:22",
+                    client_order_id="o6-rest-1",
+                    new_price=bad_px,
+                ),
+            )
+            assert out_bad.status == WriteStatus.DEFINITE_REJECT
+            assert out_bad.error_code == "EC958"
+
+        # Cancel resting order so cash returns to 1,000,000
+        g_can = _issue_driver_grant(
+            driver, account_id="paper-ocr06", intent_id="o6-can", client_order_id="o6-can-1"
+        )
+        driver.send_single_write(
+            g_can,
+            "cancel_order",
+            CancelOrderRequest(symbol="NSE:22", client_order_id="o6-rest-1"),
+        )
+        assert driver.get_account_summary("paper-ocr06").equity == Decimal("1000000")
+
+        # 2. LONG fill + MtM tick + full close: equity == initial_equity + realized + unrealized!
+        now = datetime.now(UTC)
+        driver.seed_ticker(
+            TickerSnapshot(
+                route="ALICEBLUE___STK",
+                symbol="NSE:22",
+                last_price=Decimal("1350.00"),
+                bid_price=Decimal("1349.95"),
+                ask_price=Decimal("1350.00"),
+                observed_at_utc=now,
+            )
+        )
+        g_buy = _issue_driver_grant(
+            driver, account_id="paper-ocr06", intent_id="o6-buy", client_order_id="o6-buy-1"
+        )
+        out_buy = driver.send_single_write(
+            g_buy,
+            "place_order",
+            OrderRequest(
+                symbol="NSE:22",
+                side=OrderSide.BUY,
+                order_type=OrderType.LIMIT,
+                quantity=Decimal("10"),
+                quantity_unit="shares",
+                price=Decimal("1350.00"),
+                client_order_id="o6-buy-1",
+            ),
+        )
+        assert out_buy.order is not None and out_buy.order.status == OrderLifecycleStatus.FILLED
+        # Immediately after buying 10 @ 1350, cash is 986,500 + 13,500 shares = 1,000,000 equity!
+        assert driver.fetch_balances("paper-ocr06")[0].available == Decimal("986500.00")
+        assert driver.get_account_summary("paper-ocr06").equity == Decimal("1000000.00")
+
+        # Mark rises to 1370.00 -> unrealized_pnl = +200.00, equity = 1,000,200.00
+        driver.seed_ticker(
+            TickerSnapshot(
+                route="ALICEBLUE___STK",
+                symbol="NSE:22",
+                last_price=Decimal("1370.00"),
+                bid_price=Decimal("1370.00"),
+                ask_price=Decimal("1370.05"),
+                observed_at_utc=now,
+            )
+        )
+        pos_long = driver.fetch_positions("paper-ocr06")[0]
+        assert pos_long.mark_price == Decimal("1370.00")
+        assert pos_long.unrealized_pnl == Decimal("200.00")
+        assert driver.get_account_summary("paper-ocr06").equity == Decimal("1000200.00")
+
+        # 3. Seeded SHORT position with locked collateral unlocks cleanly when covered
+        driver.seed_balances(
+            [
+                BalanceSnapshot(
+                    route="ALICEBLUE___STK",
+                    account_id="paper-ocr06",
+                    currency="INR",
+                    total=Decimal("1000000.00"),
+                    available=Decimal("986500.00"),
+                    locked=Decimal("13500.00"),
+                    observed_at_utc=now,
+                )
+            ]
+        )
+        driver.seed_positions(
+            [
+                PositionSnapshot(
+                    route="ALICEBLUE___STK",
+                    account_id="paper-ocr06",
+                    symbol="NSE:22",
+                    position_side="SHORT",
+                    quantity=Decimal("10"),
+                    quantity_unit="shares",
+                    avg_entry_price=Decimal("1350.00"),
+                    mark_price=Decimal("1350.00"),
+                    unrealized_pnl=Decimal("0"),
+                    observed_at_utc=now,
+                )
+            ]
+        )
+        # Mark drops to 1340.00 -> SHORT unrealized_pnl = +100.00, equity = 1,000,100.00
+        driver.seed_ticker(
+            TickerSnapshot(
+                route="ALICEBLUE___STK",
+                symbol="NSE:22",
+                last_price=Decimal("1340.00"),
+                bid_price=Decimal("1339.95"),
+                ask_price=Decimal("1340.00"),
+                observed_at_utc=now,
+            )
+        )
+        pos_short = driver.fetch_positions("paper-ocr06")[0]
+        assert pos_short.unrealized_pnl == Decimal("100.00")
+        assert driver.get_account_summary("paper-ocr06").equity == Decimal("1000100.00")
+
+        # Cover 10 short @ 1340 -> locked 13,500 released + 100 profit -> free=1,000,100, locked=0
+        g_cov = _issue_driver_grant(
+            driver, account_id="paper-ocr06", intent_id="o6-cov", client_order_id="o6-cov-1"
+        )
+        driver.send_single_write(
+            g_cov,
+            "place_order",
+            OrderRequest(
+                symbol="NSE:22",
+                side=OrderSide.BUY,
+                order_type=OrderType.LIMIT,
+                quantity=Decimal("10"),
+                quantity_unit="shares",
+                price=Decimal("1340.00"),
+                client_order_id="o6-cov-1",
+            ),
+        )
+        final_bal = driver.fetch_balances("paper-ocr06")[0]
+        assert final_bal.locked == Decimal("0.00")
+        assert final_bal.available == Decimal("1000100.00")
+        assert driver.get_account_summary("paper-ocr06").equity == Decimal("1000100.00")
