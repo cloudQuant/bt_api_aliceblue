@@ -655,3 +655,130 @@ class TestAliceBlueVenueContractSuite(BaseVenueContractSuite):
             loaded = load_golden(gf)
             assert isinstance(loaded, dict | list)
             assert gf in test_sources, f"Golden fixture {gf!r} is orphaned from test suite"
+
+    def test_ocr03_05_min_qty_pre_strip_order_tag_symbol_alias_and_multirow_position_matching(
+        self,
+    ) -> None:
+        from decimal import Decimal
+
+        import pytest
+        from bt_api_base.contracts.errors import ContractError
+        from bt_api_base.contracts.models import (
+            InstrumentId,
+            InstrumentSpec,
+            OrderRequest,
+            OrderSide,
+            OrderType,
+            TimeInForce,
+        )
+
+        from bt_api_aliceblue.containers import extract_aliceblue_position_row
+        from bt_api_aliceblue.normalization import (
+            derive_aliceblue_order_tag,
+            resolve_order_quantity,
+        )
+
+        # 1. resolve_order_quantity enforces spec.min_qty lower bound (EC904)
+        min100_spec = InstrumentSpec(
+            instrument_id=InstrumentId(
+                venue="ALICEBLUE",
+                market_type="STK",
+                canonical_symbol="NFO:54957",
+                native_symbol="54957",
+                quote_ccy="INR",
+                settle_ccy="INR",
+                exchange_code="NFO",
+                conid=54957,
+            ),
+            native_quantity_unit="shares",
+            tick_size=Decimal("0.05"),
+            lot_size=Decimal("50"),
+            min_qty=Decimal("100"),
+            max_qty=Decimal("50000000"),
+            contract_multiplier=Decimal("1"),
+        )
+        req_below_min = OrderRequest(
+            symbol="NFO:54957",
+            side=OrderSide.BUY,
+            order_type=OrderType.LIMIT,
+            quantity=Decimal("1"),
+            quantity_unit="lots",
+            price=Decimal("84.00"),
+            time_in_force=TimeInForce.DAY,
+        )
+        with pytest.raises(ContractError, match="EC904"):
+            resolve_order_quantity(req_below_min, min100_spec)
+
+        req_at_min = OrderRequest(
+            symbol="NFO:54957",
+            side=OrderSide.BUY,
+            order_type=OrderType.LIMIT,
+            quantity=Decimal("2"),
+            quantity_unit="lots",
+            price=Decimal("84.00"),
+            time_in_force=TimeInForce.DAY,
+        )
+        assert resolve_order_quantity(req_at_min, min100_spec) == (100, Decimal("100"))
+
+        # 2. derive_aliceblue_order_tag rejects bool, control chars BEFORE .strip(), and blank tag
+        with pytest.raises(ContractError, match="EC984"):
+            derive_aliceblue_order_tag("coid-1", explicit_tag="tag_ok\r\n")
+        with pytest.raises(ContractError, match="EC984"):
+            derive_aliceblue_order_tag("coid-1", explicit_tag="   ")
+        with pytest.raises(ContractError, match="EC984"):
+            derive_aliceblue_order_tag("coid\x00bad")
+        with pytest.raises(ContractError, match="EC984"):
+            derive_aliceblue_order_tag(True)  # type: ignore[arg-type]
+        with pytest.raises(ContractError, match="EC984"):
+            derive_aliceblue_order_tag("coid-1", explicit_tag=False)  # type: ignore[arg-type]
+        assert derive_aliceblue_order_tag("order:with:colons/1").startswith("bt-")
+
+        # 3. AliceBlueSymbolData unpacks top-level {"NSE": [...]} and normalizes exchange aliases
+        cm_nse = load_golden("contract_master_nse.json")
+        sym_dict = AliceBlueSymbolData(cm_nse, has_been_json_encoded=True).init_data()
+        assert sym_dict.symbol_name == "NSE:22"
+        assert sym_dict.base_asset == "ACC"
+
+        sym_alias = AliceBlueSymbolData(
+            {"exch": "NSEEQ", "token": "22", "symbol": "ACC", "tick_size": "0.05", "lot_size": "1"},
+            has_been_json_encoded=True,
+        ).init_data()
+        assert sym_alias.symbol_name == "NSE:22"
+
+        # 4. AliceBluePositionData selects exact symbol row in multi-row payload and 0 on miss
+        multi_pos = {
+            "status": "Ok",
+            "result": [
+                {
+                    "clientId": "912444",
+                    "exchange": "NSE",
+                    "instrumentId": "22",
+                    "product": "CNC",
+                    "netQuantity": "15",
+                    "netAveragePrice": "1350.00",
+                    "ltp": "1355.00",
+                },
+                {
+                    "clientId": "912444",
+                    "exchange": "NSEEQ",
+                    "instrumentId": "14366",
+                    "product": "MIS",
+                    "netQuantity": "-100",
+                    "netAveragePrice": "7.50",
+                    "ltp": "7.20",
+                },
+            ],
+        }
+        pos_second = AliceBluePositionData(
+            multi_pos, "NSE:14366", "STK", has_been_json_encoded=True
+        ).init_data()
+        assert pos_second.position_symbol_name == "NSE:14366"
+        assert pos_second.position_side == "SHORT"
+        assert pos_second.position_volume == 100.0
+
+        pos_miss = AliceBluePositionData(
+            multi_pos, "NSE:99999", "STK", has_been_json_encoded=True
+        ).init_data()
+        assert pos_miss.position_symbol_name == "NSE:99999"
+        assert pos_miss.position_volume == 0.0
+        assert extract_aliceblue_position_row(multi_pos, target_symbol="NSE:99999") == {}

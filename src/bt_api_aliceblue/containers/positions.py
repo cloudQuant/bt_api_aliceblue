@@ -9,6 +9,7 @@ from typing import Any
 
 from bt_api_base._compat import Self
 from bt_api_base.containers.positions.position import PositionData
+from bt_api_base.contracts.errors import ContractError
 
 from bt_api_aliceblue.containers._helpers import (
     clean_id_text,
@@ -19,6 +20,7 @@ from bt_api_aliceblue.containers._helpers import (
     snapshot_payload,
 )
 from bt_api_aliceblue.normalization import to_decimal
+from bt_api_aliceblue.symbol_codec import normalize_aliceblue_exchange, parse_aliceblue_symbol
 
 __all__ = [
     "AliceBluePositionData",
@@ -26,9 +28,70 @@ __all__ = [
 ]
 
 
-def extract_aliceblue_position_row(raw: Any) -> Mapping[str, Any]:
+def _normalize_pos_exchange(raw_exch: str) -> str:
+    cleaned = raw_exch.strip().upper()
+    if not cleaned:
+        return ""
+    try:
+        return normalize_aliceblue_exchange(cleaned)
+    except ContractError:
+        return cleaned
+
+
+def _row_matches_target_symbol(
+    row: Mapping[str, Any],
+    *,
+    want_exch: str,
+    want_tok: str,
+) -> tuple[bool, bool]:
+    if "isin" in row or "dpQuantity" in row or "nseInstrumentId" in row or "bseInstrumentId" in row:
+        nse_id = clean_token_id(row.get("nseInstrumentId"))
+        bse_id = clean_token_id(row.get("bseInstrumentId"))
+        had_id = (nse_id is not None) or (bse_id is not None)
+        if want_exch == "NSE" and nse_id == want_tok:
+            return (True, True)
+        if want_exch == "BSE" and bse_id == want_tok:
+            return (True, True)
+        return (False, had_id)
+
+    raw_exch = str(row.get("exchange") or row.get("exch") or "").strip().upper()
+    inst_id = clean_token_id(
+        row.get("instrumentId") if row.get("instrumentId") is not None else row.get("token")
+    )
+    if raw_exch and inst_id is not None:
+        norm_exch = _normalize_pos_exchange(raw_exch)
+        return (norm_exch == want_exch and inst_id == want_tok, True)
+    return (False, False)
+
+
+def extract_aliceblue_position_row(
+    raw: Any,
+    *,
+    target_symbol: str | None = None,
+) -> Mapping[str, Any]:
     rows = extract_result_rows(raw)
-    return rows[0] if rows else {}
+    if not rows:
+        return {}
+    sym_text = str(target_symbol or "").strip()
+    if sym_text and (":" in sym_text or "|" in sym_text):
+        try:
+            want_exch, want_tok_int = parse_aliceblue_symbol(sym_text)
+            want_tok = str(want_tok_int)
+        except ContractError:
+            return rows[0]
+
+        any_identifiable = False
+        for cand in rows:
+            matched, had_id = _row_matches_target_symbol(
+                cand, want_exch=want_exch, want_tok=want_tok
+            )
+            if matched:
+                return cand
+            if had_id:
+                any_identifiable = True
+        if len(rows) > 1 or any_identifiable:
+            return {}
+    return rows[0]
 
 
 class AliceBluePositionData(PositionData):
@@ -58,7 +121,7 @@ class AliceBluePositionData(PositionData):
             )
             self.has_been_json_encoded = True
 
-        row = extract_aliceblue_position_row(self.position_data)
+        row = extract_aliceblue_position_row(self.position_data, target_symbol=self.symbol_name)
         self.account_id = clean_id_text(row.get("clientId"))
 
         # Case 1: DEMAT Holding (`GET /open-api/od/v1/holdings/CNC` or `/MTF`)
@@ -99,8 +162,11 @@ class AliceBluePositionData(PositionData):
             return self
 
         # Case 2: Open Position (`GET /open-api/od/v1/positions`)
-        exch = str(row.get("exchange") or "").strip().upper()
-        inst_id = clean_token_id(row.get("instrumentId"))
+        raw_exch = str(row.get("exchange") or row.get("exch") or "").strip().upper()
+        exch = _normalize_pos_exchange(raw_exch)
+        inst_id = clean_token_id(
+            row.get("instrumentId") if row.get("instrumentId") is not None else row.get("token")
+        )
         self.position_symbol_name = (
             f"{exch}:{inst_id}" if (exch and inst_id is not None) else self.symbol_name
         )

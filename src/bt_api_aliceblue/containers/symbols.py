@@ -7,6 +7,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from bt_api_base.containers.symbols.symbol import SymbolData
+from bt_api_base.contracts.errors import ContractError
 
 from bt_api_aliceblue.containers._helpers import (
     clean_id_text,
@@ -16,6 +17,7 @@ from bt_api_aliceblue.containers._helpers import (
     opt_decimal_float,
     snapshot_payload,
 )
+from bt_api_aliceblue.symbol_codec import normalize_aliceblue_exchange
 
 __all__ = ["AliceBlueSymbolData"]
 
@@ -30,6 +32,16 @@ def _get_ci(row: Mapping[str, Any], *keys: str) -> Any:
         if lk in lower_map and lower_map[lk] not in (None, ""):
             return lower_map[lk]
     return None
+
+
+def _normalize_symbol_exch(raw_exch: str) -> str:
+    cleaned = raw_exch.strip().upper()
+    if not cleaned:
+        return ""
+    try:
+        return normalize_aliceblue_exchange(cleaned)
+    except ContractError:
+        return cleaned
 
 
 class AliceBlueSymbolData(SymbolData):
@@ -59,9 +71,26 @@ class AliceBlueSymbolData(SymbolData):
             )
             self.has_been_json_encoded = True
 
+        inferred_exch = ""
         rows = extract_result_rows(self.symbol_data)
+        if isinstance(self.symbol_data, Mapping) and (
+            not rows
+            or (
+                len(rows) == 1
+                and _get_ci(rows[0], "token", "instrumentId", "instrument_id") is None
+            )
+        ):
+            for seg_key, seg_val in self.symbol_data.items():
+                if isinstance(seg_val, list | tuple):
+                    cand_rows = [item for item in seg_val if isinstance(item, Mapping)]
+                    if cand_rows:
+                        rows = cand_rows
+                        inferred_exch = str(seg_key or "").strip().upper()
+                        break
+
         row: Mapping[str, Any] = rows[0] if rows else {}
-        exch = str(_get_ci(row, "exch", "exchange") or "").strip().upper()
+        raw_exch = str(_get_ci(row, "exch", "exchange") or inferred_exch).strip().upper()
+        exch = _normalize_symbol_exch(raw_exch)
         tok = clean_token_id(_get_ci(row, "token", "instrumentId", "instrument_id"))
         self.symbol_name = f"{exch}:{tok}" if (exch and tok is not None) else ""
         self.base_asset = clean_id_text(

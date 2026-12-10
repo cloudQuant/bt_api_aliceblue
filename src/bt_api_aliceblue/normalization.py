@@ -36,6 +36,7 @@ from bt_api_base.contracts.plugins import VenueNormalizationSpec
 _IST = ZoneInfo("Asia/Kolkata")
 _SAFE_TAG_RE = re.compile(r"^[A-Za-z0-9_-]{1,50}$")
 _SCI_EXP_RE = re.compile(r"[eE][+-]?(\d+)")
+_CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
 
 ALICEBLUE_MAX_ORDER_TAG_LEN = 50
 ALICEBLUE_MAX_ALGO_ID_LEN = 12
@@ -270,6 +271,16 @@ def resolve_order_quantity(
             )
         units_dec = qty
 
+    if (
+        spec is not None
+        and spec.min_qty is not None
+        and spec.min_qty > Decimal("0")
+        and units_dec < spec.min_qty
+    ):
+        raise ContractError(
+            f"[ALICEBLUE] Order quantity {units_dec} is below min_qty {spec.min_qty} (EC904)"
+        )
+
     max_allowed = (
         min(spec.max_qty, ALICEBLUE_MAX_ORDER_QUANTITY)
         if (spec is not None and spec.max_qty is not None)
@@ -288,8 +299,18 @@ def derive_aliceblue_order_tag(
     explicit_tag: str | None = None,
 ) -> str:
     """Produce a valid Aliceblue `orderTag` (`<= 50` safe chars, preventing `EC971`/`EC984`)."""
-    if explicit_tag is not None and str(explicit_tag).strip():
-        cleaned = str(explicit_tag).strip()
+    if isinstance(explicit_tag, bool) or isinstance(client_order_id, bool):
+        raise ContractError("[ALICEBLUE] orderTag / client_order_id must not be bool (EC984)")
+
+    if explicit_tag is not None:
+        raw_explicit = str(explicit_tag)
+        if _CONTROL_CHAR_RE.search(raw_explicit):
+            raise ContractError(
+                f"[ALICEBLUE] orderTag contains control characters (EC984): {explicit_tag!r}"
+            )
+        cleaned = raw_explicit.strip()
+        if not cleaned:
+            raise ContractError("[ALICEBLUE] explicit orderTag must not be blank (EC984)")
         if len(cleaned) > ALICEBLUE_MAX_ORDER_TAG_LEN:
             raise ContractError(
                 f"[ALICEBLUE] orderTag exceeds {ALICEBLUE_MAX_ORDER_TAG_LEN} chars (EC971)"
@@ -300,9 +321,16 @@ def derive_aliceblue_order_tag(
             )
         return cleaned
 
-    if not client_order_id or not client_order_id.strip():
+    if client_order_id is None:
         return ""
-    raw = client_order_id.strip()
+    raw_coid = str(client_order_id)
+    if _CONTROL_CHAR_RE.search(raw_coid):
+        raise ContractError(
+            f"[ALICEBLUE] client_order_id contains control characters (EC984): {client_order_id!r}"
+        )
+    raw = raw_coid.strip()
+    if not raw:
+        return ""
     if _SAFE_TAG_RE.match(raw):
         return raw
     digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
