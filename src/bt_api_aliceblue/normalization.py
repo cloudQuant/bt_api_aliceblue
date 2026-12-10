@@ -35,11 +35,14 @@ from bt_api_base.contracts.plugins import VenueNormalizationSpec
 
 _IST = ZoneInfo("Asia/Kolkata")
 _SAFE_TAG_RE = re.compile(r"^[A-Za-z0-9_-]{1,50}$")
+_SCI_EXP_RE = re.compile(r"[eE][+-]?(\d+)")
 
 ALICEBLUE_MAX_ORDER_TAG_LEN = 50
 ALICEBLUE_MAX_ALGO_ID_LEN = 12
 ALICEBLUE_MAX_DEVICE_ID_LEN = 98
 ALICEBLUE_MAX_ORDER_QUANTITY = Decimal("50000000")
+MAX_DECIMAL_TEXT_LEN = 64
+MAX_DECIMAL_EXPONENT = 28
 ALLOWED_ALICEBLUE_QUANTITY_UNITS: frozenset[str] = frozenset({"shares", "lots", "base"})
 _MAX_VALID_EPOCH_SEC = 32_503_680_000.0  # 3000-01-01T00:00:00Z upper sanity ceiling
 
@@ -71,7 +74,10 @@ __all__ = [
     "ALICEBLUE_MAX_ORDER_QUANTITY",
     "ALICEBLUE_MAX_ORDER_TAG_LEN",
     "ALLOWED_ALICEBLUE_QUANTITY_UNITS",
+    "MAX_DECIMAL_EXPONENT",
+    "MAX_DECIMAL_TEXT_LEN",
     "SUPPORTED_ALICEBLUE_RESOLUTIONS",
+    "aliceblue_fill_sort_key",
     "build_aliceblue_normalization_spec",
     "derive_aliceblue_order_tag",
     "is_fill_after_cursor",
@@ -104,14 +110,35 @@ def to_decimal(raw: Any, default: str | None = "0") -> Decimal:
     if isinstance(raw, Decimal):
         if not raw.is_finite():
             raise ContractError(f"[ALICEBLUE] Non-finite Decimal value: {raw!r}")
+        if raw != Decimal("0") and abs(raw.adjusted()) > MAX_DECIMAL_EXPONENT:
+            if default is None:
+                raise ContractError(f"[ALICEBLUE] Decimal exponent out of bounds: {raw!r}")
+            return Decimal(default)
         return raw
     if isinstance(raw, int):
+        if len(str(abs(raw))) > MAX_DECIMAL_EXPONENT + 1:
+            if default is None:
+                raise ContractError("[ALICEBLUE] Integer magnitude out of Decimal bounds")
+            return Decimal(default)
         return Decimal(raw)
     text = str(raw) if isinstance(raw, float) else str(raw).strip().replace(",", "")
     if not text or text == "--":
         if default is None:
             raise ContractError("[ALICEBLUE] Empty string cannot convert to Decimal")
         return Decimal(default)
+    if len(text) > MAX_DECIMAL_TEXT_LEN:
+        if default is None:
+            raise ContractError(f"[ALICEBLUE] Decimal text exceeds {MAX_DECIMAL_TEXT_LEN} chars")
+        return Decimal(default)
+    exp_m = _SCI_EXP_RE.search(text)
+    if exp_m is not None:
+        exp_digits = exp_m.group(1)
+        if len(exp_digits) > 4 or int(exp_digits) > MAX_DECIMAL_EXPONENT:
+            if default is None:
+                raise ContractError(
+                    f"[ALICEBLUE] Scientific exponent exceeds {MAX_DECIMAL_EXPONENT}: {text!r}"
+                )
+            return Decimal(default)
     try:
         dec = Decimal(text)
     except InvalidOperation as exc:
@@ -120,6 +147,10 @@ def to_decimal(raw: Any, default: str | None = "0") -> Decimal:
         return Decimal(default)
     if not dec.is_finite():
         raise ContractError(f"[ALICEBLUE] Non-finite numeric value {raw!r}")
+    if dec != Decimal("0") and abs(dec.adjusted()) > MAX_DECIMAL_EXPONENT:
+        if default is None:
+            raise ContractError(f"[ALICEBLUE] Decimal exponent out of bounds: {text!r}")
+        return Decimal(default)
     return dec
 
 
@@ -295,6 +326,12 @@ def parse_aliceblue_fills_cursor(cursor: str | None) -> tuple[int, str]:
     return (int(ms_part), fid_part.strip())
 
 
+def aliceblue_fill_sort_key(fill_id: str) -> tuple[tuple[int, int, str], ...]:
+    """Natural alphanumeric total-order key aligning `fetch_fills` sort with cursor filter."""
+    parts = re.split(r"(\d+)", str(fill_id or "").strip())
+    return tuple((0, int(p), "") if p.isdigit() else (1, 0, p) for p in parts if p != "")
+
+
 def is_fill_after_cursor(
     *,
     exec_ms: int,
@@ -308,6 +345,4 @@ def is_fill_after_cursor(
         return True
     if exec_ms < cursor_ms:
         return False
-    if fill_id.isdigit() and cursor_fid.isdigit():
-        return int(fill_id) > int(cursor_fid)
-    return fill_id > cursor_fid
+    return aliceblue_fill_sort_key(fill_id) > aliceblue_fill_sort_key(cursor_fid)

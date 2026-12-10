@@ -91,6 +91,7 @@ from bt_api_aliceblue.errors import (
 from bt_api_aliceblue.feeds.stock import AliceBlueRequestDataStock
 from bt_api_aliceblue.instrument_rules import project_aliceblue_instrument_rules
 from bt_api_aliceblue.normalization import (
+    aliceblue_fill_sort_key,
     derive_aliceblue_order_tag,
     is_fill_after_cursor,
     parse_aliceblue_fills_cursor,
@@ -246,6 +247,7 @@ class AliceBlueLiveRouteDriver(AliceBluePaperExecutionMixin):
             else:
                 self._active_backend = "local_paper"
 
+        self._owns_feed: bool = feed is None
         if feed is not None:
             self._feed = feed
         else:
@@ -293,7 +295,8 @@ class AliceBlueLiveRouteDriver(AliceBluePaperExecutionMixin):
         rest_host = urlparse(self._feed.get_environment_info()["rest_base_url"]).hostname or ""
         targets_live = self._active_backend == "venue_live" or is_live_aliceblue_host(rest_host)
         if self._write_enabled and targets_live and not uses_mock and not allow_prod_write:
-            self._feed.disconnect()
+            if self._owns_feed:
+                self._feed.disconnect()
             raise ContractError(
                 "[ALICEBLUE] Live writes require options['allow_production_write']='true'"
             )
@@ -546,6 +549,20 @@ class AliceBlueLiveRouteDriver(AliceBluePaperExecutionMixin):
             return None
         msg_type = str(frame.get("t") or "").strip().lower()
         if msg_type != "om" and "norenordno" not in frame and "brokerOrderId" not in frame:
+            return None
+        expected_uid = self._feed.user_id.strip().upper()
+        frame_uid = (
+            str(
+                frame.get("clientId")
+                or frame.get("actid")
+                or frame.get("uid")
+                or frame.get("accountId")
+                or ""
+            )
+            .strip()
+            .upper()
+        )
+        if frame_uid and expected_uid and frame_uid != expected_uid:
             return None
         raw_oid = frame.get("norenordno") or frame.get("brokerOrderId")
         if isinstance(raw_oid, bool):
@@ -1086,9 +1103,17 @@ class AliceBlueLiveRouteDriver(AliceBluePaperExecutionMixin):
                 resp, reason="positions_unavailable", allow_empty=True
             )
             rows = extract_result_rows(payload)
+            expected_uid = self._feed.user_id.strip().upper()
             now_utc = datetime.now(UTC)
             out: list[PositionSnapshot] = []
             for row in rows:
+                row_client = (
+                    str(row.get("clientId") or row.get("actid") or row.get("accountId") or "")
+                    .strip()
+                    .upper()
+                )
+                if row_client and expected_uid and row_client != expected_uid:
+                    continue
                 exch = str(row.get("exchange") or "").strip().upper()
                 inst_str = str(row.get("instrumentId") or "").strip()
                 if not exch or not inst_str.isdigit() or int(inst_str) <= 0:
@@ -1157,9 +1182,17 @@ class AliceBlueLiveRouteDriver(AliceBluePaperExecutionMixin):
         )
         payload = self._unwrap_remote_payload(resp, reason="holdings_unavailable", allow_empty=True)
         rows = extract_result_rows(payload)
+        expected_uid = self._feed.user_id.strip().upper()
         now_utc = datetime.now(UTC)
         out: list[PositionSnapshot] = []
         for row in rows:
+            row_client = (
+                str(row.get("clientId") or row.get("actid") or row.get("accountId") or "")
+                .strip()
+                .upper()
+            )
+            if row_client and expected_uid and row_client != expected_uid:
+                continue
             total_qty = to_decimal(row.get("totalQuantity"), "0")
             dp_qty = to_decimal(row.get("dpQuantity"), "0")
             t1_qty = to_decimal(row.get("t1Quantity"), "0")
@@ -1288,8 +1321,16 @@ class AliceBlueLiveRouteDriver(AliceBluePaperExecutionMixin):
                 resp, reason="fills_unavailable", allow_empty=True
             )
             rows = extract_result_rows(payload)
+            expected_uid = self._feed.user_id.strip().upper()
             matching: list[tuple[int, FillSnapshot]] = []
             for row in rows:
+                row_client = (
+                    str(row.get("clientId") or row.get("actid") or row.get("accountId") or "")
+                    .strip()
+                    .upper()
+                )
+                if row_client and expected_uid and row_client != expected_uid:
+                    continue
                 exch = str(row.get("exchange") or "").strip().upper()
                 inst_str = str(row.get("instrumentId") or "").strip()
                 if not exch or not inst_str.isdigit() or int(inst_str) <= 0:
@@ -1349,7 +1390,7 @@ class AliceBlueLiveRouteDriver(AliceBluePaperExecutionMixin):
                 )
                 matching.append((exec_ms, snap))
 
-            matching.sort(key=lambda it: (it[0], it[1].fill_id))
+            matching.sort(key=lambda it: (it[0], aliceblue_fill_sort_key(it[1].fill_id)))
             fills_out = tuple(it[1] for it in matching)
             next_cur = f"{matching[-1][0]}:{matching[-1][1].fill_id}" if matching else cursor
             return fills_out, next_cur
@@ -1364,7 +1405,7 @@ class AliceBlueLiveRouteDriver(AliceBluePaperExecutionMixin):
                     exec_ms=ms, fill_id=f.fill_id, cursor_ms=cur_ms, cursor_fid=cur_fid
                 ):
                     paper_matching.append((ms, f))
-        paper_matching.sort(key=lambda it: (it[0], it[1].fill_id))
+        paper_matching.sort(key=lambda it: (it[0], aliceblue_fill_sort_key(it[1].fill_id)))
         out_p = tuple(it[1] for it in paper_matching)
         next_p = (
             f"{paper_matching[-1][0]}:{paper_matching[-1][1].fill_id}" if paper_matching else cursor
@@ -1506,7 +1547,8 @@ class AliceBlueLiveRouteDriver(AliceBluePaperExecutionMixin):
             if self._closed:
                 return
             self._closed = True
-        self._feed.disconnect()
+        if self._owns_feed:
+            self._feed.disconnect()
 
     def __enter__(self) -> Self:
         return self

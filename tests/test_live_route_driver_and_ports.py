@@ -1235,3 +1235,131 @@ def test_ocr06_paper_equity_conservation_mtm_zero_amend_guard_and_seeded_short_c
         assert final_bal.locked == Decimal("0.00")
         assert final_bal.available == Decimal("1000100.00")
         assert driver.get_account_summary("paper-ocr06").equity == Decimal("1000100.00")
+
+
+def test_ocr07_feed_ownership_fill_cursor_decimal_dos_ist_expiry_and_isolation() -> None:
+    from bt_api_aliceblue.instrument_rules import project_aliceblue_instrument_rules
+    from bt_api_aliceblue.normalization import to_decimal
+
+    manifest = build_manifest()
+    desc = manifest.routes["ALICEBLUE___STK"]
+
+    # 1. Injected feed MUST NOT be closed by driver.close() or write-fence failure!
+    shared_feed = AliceBlueRequestDataStock(
+        environment="sandbox",
+        custom_rest_url=SANDBOX_TEST_BASE_URL,
+        user_id=DEMO_USER_ID,
+        user_session=DEMO_USER_SESSION,
+        transport=build_aliceblue_mock_transport(
+            overrides={
+                "/open-api/od/v1/orders/trades": {
+                    "status": "Ok",
+                    "result": [
+                        {
+                            "clientId": "OTHER_USER_999",
+                            "exchange": "NSE",
+                            "instrumentId": "22",
+                            "exchangeTradeId": "98",
+                            "brokerOrderId": "B98",
+                            "tradedPrice": "1350.00",
+                            "filledQuantity": "10",
+                            "transactionType": "BUY",
+                            "fillTimestamp": "2026-08-19 10:00:00",
+                        },
+                        {
+                            "clientId": DEMO_USER_ID,
+                            "exchange": "NSE",
+                            "instrumentId": "22",
+                            "exchangeTradeId": "100",
+                            "brokerOrderId": "B100",
+                            "tradedPrice": "1350.00",
+                            "filledQuantity": "10",
+                            "transactionType": "BUY",
+                            "fillTimestamp": "2026-08-19 10:00:00",
+                        },
+                        {
+                            "clientId": DEMO_USER_ID,
+                            "exchange": "NSE",
+                            "instrumentId": "22",
+                            "exchangeTradeId": "99",
+                            "brokerOrderId": "B99",
+                            "tradedPrice": "1350.00",
+                            "filledQuantity": "10",
+                            "transactionType": "BUY",
+                            "fillTimestamp": "2026-08-19 10:00:00",
+                        },
+                    ],
+                },
+                "/open-api/od/v1/positions": {
+                    "status": "Ok",
+                    "result": [
+                        {
+                            "clientId": "OTHER_USER_999",
+                            "exchange": "NSE",
+                            "instrumentId": "22",
+                            "netQuantity": "50",
+                            "netAveragePrice": "1350",
+                            "ltp": "1355",
+                        },
+                        {
+                            "clientId": DEMO_USER_ID,
+                            "exchange": "NSE",
+                            "instrumentId": "14366",
+                            "netQuantity": "100",
+                            "netAveragePrice": "6.95",
+                            "ltp": "7.10",
+                        },
+                    ],
+                },
+            }
+        ),
+    )
+    try:
+        rc = _StubRouteConfig(account_id=DEMO_USER_ID, environment="sandbox", write_enabled=False)
+        driver = AliceBlueLiveRouteDriver(
+            manifest=manifest, descriptor=desc, route_config=rc, feed=shared_feed
+        )
+        # 2. Foreign clientId rows are filtered out in positions, fills & order WS frames
+        positions = driver.fetch_positions(DEMO_USER_ID)
+        assert [p.symbol for p in positions] == ["NSE:14366"]
+        assert (
+            driver.ingest_order_ws_frame(
+                {
+                    "t": "om",
+                    "actid": "OTHER_USER_999",
+                    "norenordno": "9991",
+                    "exch": "NSE",
+                    "token": "22",
+                    "status": "OPEN",
+                }
+            )
+            is None
+        )
+
+        # 3. Natural fill sorting & cursor pagination ("99" BEFORE "100" at same millisecond!)
+        fills, cur = driver.fetch_fills(DEMO_USER_ID)
+        assert [f.fill_id for f in fills] == ["99", "100"]
+        assert cur is not None and cur.endswith(":100")
+        more_fills, _ = driver.fetch_fills(DEMO_USER_ID, cursor=cur)
+        assert more_fills == ()
+
+        driver.close()
+        # Caller-injected feed MUST remain open!
+        assert shared_feed.is_closed is False
+        assert shared_feed.is_connected() is True
+    finally:
+        shared_feed.disconnect()
+
+    # 4. to_decimal DoS bombs (oversized text or huge scientific exponent) fail closed instantly
+    with pytest.raises(ContractError):
+        to_decimal("1e999999999", default=None)
+    with pytest.raises(ContractError):
+        to_decimal("9" * 100, default=None)
+    assert to_decimal("1e999999999", default="0") == Decimal("0")
+    assert to_decimal("9" * 100, default="0") == Decimal("0")
+
+    # 5. IST expiry: 2026-08-27 00:00:00 IST (1787769000) == "2026-08-27" (NOT "2026-08-26"!)
+    specs = project_aliceblue_instrument_rules(
+        [{"exch": "NFO", "token": "54957", "expiry": "1787769000"}]
+    )
+    assert specs[0].instrument_id.expiry == "2026-08-27"

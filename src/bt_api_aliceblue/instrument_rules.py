@@ -11,16 +11,22 @@ from __future__ import annotations
 import csv
 import io
 from collections.abc import Mapping, Sequence
-from datetime import UTC, datetime
+from datetime import datetime
 from decimal import Decimal
 from typing import Any, Literal
+from zoneinfo import ZoneInfo
 
+from bt_api_base.contracts.errors import ContractError
 from bt_api_base.contracts.models import InstrumentId, InstrumentSpec
 
 from bt_api_aliceblue.normalization import ALICEBLUE_MAX_ORDER_QUANTITY, to_decimal
 from bt_api_aliceblue.symbol_codec import VALID_ALICEBLUE_EXCHANGES, normalize_aliceblue_exchange
 
+_IST = ZoneInfo("Asia/Kolkata")
+MAX_CONTRACT_MASTER_ROWS: int = 500_000
+
 __all__ = [
+    "MAX_CONTRACT_MASTER_ROWS",
     "parse_aliceblue_contract_master_csv",
     "project_aliceblue_instrument_rules",
 ]
@@ -34,6 +40,10 @@ def parse_aliceblue_contract_master_csv(csv_text: str) -> list[dict[str, Any]]:
     reader = csv.DictReader(io.StringIO(cleaned))
     rows: list[dict[str, Any]] = []
     for raw_row in reader:
+        if len(rows) >= MAX_CONTRACT_MASTER_ROWS:
+            raise ContractError(
+                f"[ALICEBLUE] Contract Master CSV exceeds {MAX_CONTRACT_MASTER_ROWS} row limit"
+            )
         norm_row = {
             str(k).strip().lower().replace(" ", "_"): (v.strip() if isinstance(v, str) else v)
             for k, v in raw_row.items()
@@ -48,16 +58,28 @@ def _extract_contract_rows(payload: Any) -> Sequence[Mapping[str, Any]]:
     if isinstance(payload, str):
         return parse_aliceblue_contract_master_csv(payload)
     if isinstance(payload, list):
+        if len(payload) > MAX_CONTRACT_MASTER_ROWS:
+            raise ContractError(
+                f"[ALICEBLUE] Contract Master JSON exceeds {MAX_CONTRACT_MASTER_ROWS} row limit"
+            )
         return [r for r in payload if isinstance(r, Mapping)]
     if isinstance(payload, Mapping):
         for key in ("result", "data", "contract_master"):
             inner = payload.get(key)
             if isinstance(inner, list):
+                if len(inner) > MAX_CONTRACT_MASTER_ROWS:
+                    raise ContractError(
+                        f"[ALICEBLUE] Contract Master exceeds {MAX_CONTRACT_MASTER_ROWS} row limit"
+                    )
                 return [r for r in inner if isinstance(r, Mapping)]
         # Exchange-keyed dict format e.g. `{"NSE": [{...}, ...]}`
         collected: list[Mapping[str, Any]] = []
         for k, v in payload.items():
             if str(k).strip().upper() in VALID_ALICEBLUE_EXCHANGES and isinstance(v, list):
+                if len(collected) + len(v) > MAX_CONTRACT_MASTER_ROWS:
+                    raise ContractError(
+                        f"[ALICEBLUE] Contract Master exceeds {MAX_CONTRACT_MASTER_ROWS} row limit"
+                    )
                 collected.extend(item for item in v if isinstance(item, Mapping))
         if collected:
             return collected
@@ -93,7 +115,7 @@ def _format_expiry(raw_expiry: Any) -> str | None:
         if ts > 32_503_680_000:
             return None
         try:
-            return datetime.fromtimestamp(ts, tz=UTC).strftime("%Y-%m-%d")
+            return datetime.fromtimestamp(ts, tz=_IST).strftime("%Y-%m-%d")
         except (OverflowError, OSError, ValueError):
             return None
     return text
