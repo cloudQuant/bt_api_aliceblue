@@ -27,6 +27,7 @@ import math
 import os
 import queue
 import threading
+import weakref
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -68,7 +69,11 @@ from bt_api_aliceblue.environment import (
     AliceBlueEnvironment,
     parse_aliceblue_environment,
 )
-from bt_api_aliceblue.errors import AliceBlueErrorTranslator, is_aliceblue_payload_success
+from bt_api_aliceblue.errors import (
+    AliceBlueErrorTranslator,
+    is_aliceblue_payload_success,
+    redact_aliceblue_sensitive_data,
+)
 from bt_api_aliceblue.exchange_data import AliceBlueExchangeDataStock
 from bt_api_aliceblue.symbol_codec import normalize_aliceblue_exchange
 
@@ -306,8 +311,12 @@ class AliceBlueRequestData(Feed, RestFeedMixin):
             self._max_read_retries = max_read_retries
             self._sync_transport = sync_transport
             self._async_transport = async_transport
+            self._auth_lock = threading.RLock()
             self._sync_override_lock = threading.Lock()
             self._async_engine_lock = threading.Lock()
+            self._async_override_locks: weakref.WeakKeyDictionary[
+                asyncio.AbstractEventLoop, asyncio.Lock
+            ] = weakref.WeakKeyDictionary()
             self.http_engine = HttpEngine(
                 venue="ALICEBLUE",
                 base_url=self._profile.rest_base_url,
@@ -327,6 +336,7 @@ class AliceBlueRequestData(Feed, RestFeedMixin):
                 transport=sync_transport,
             )
             self._async_http_engine: AsyncHttpEngine | None = None
+            self._async_contract_master_engine: AsyncHttpEngine | None = None
             self._wire_local = threading.local()
             self._is_closed = False
             self._connected = True
@@ -360,10 +370,21 @@ class AliceBlueRequestData(Feed, RestFeedMixin):
             if slot not in target and os.environ.get(env_name, "").strip():
                 target[slot] = os.environ[env_name].strip()
 
+    def _get_async_override_lock(self) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        with self._async_engine_lock:
+            lock = self._async_override_locks.get(loop)
+            if lock is None:
+                lock = asyncio.Lock()
+                self._async_override_locks[loop] = lock
+            return lock
+
     @property
     def async_http_engine(self) -> AsyncHttpEngine:
         if self._is_closed:
             raise ContractError("[ALICEBLUE] AliceBlueRequestData is already closed")
+        with self._auth_lock:
+            binding = self._credential_binding
         with self._async_engine_lock:
             if self._is_closed:
                 raise ContractError("[ALICEBLUE] AliceBlueRequestData is already closed")
@@ -374,14 +395,36 @@ class AliceBlueRequestData(Feed, RestFeedMixin):
                     timeout_sec=self._timeout_sec,
                     max_read_retries=self._max_read_retries,
                     rate_limiter=self._rate_limiter,
-                    binding=self._credential_binding,
+                    binding=binding,
                     transport=self._async_transport,
                 )
             return self._async_http_engine
 
     @property
+    def async_contract_master_engine(self) -> AsyncHttpEngine:
+        if self._is_closed:
+            raise ContractError("[ALICEBLUE] AliceBlueRequestData is already closed")
+        with self._auth_lock:
+            binding = self._credential_binding
+        with self._async_engine_lock:
+            if self._is_closed:
+                raise ContractError("[ALICEBLUE] AliceBlueRequestData is already closed")
+            if self._async_contract_master_engine is None:
+                self._async_contract_master_engine = AsyncHttpEngine(
+                    venue="ALICEBLUE",
+                    base_url=self._profile.contract_master_base_url,
+                    timeout_sec=self._timeout_sec,
+                    max_read_retries=self._max_read_retries,
+                    rate_limiter=self._rate_limiter,
+                    binding=binding,
+                    transport=self._async_transport,
+                )
+            return self._async_contract_master_engine
+
+    @property
     def credential_binding(self) -> CredentialBinding:
-        return self._credential_binding
+        with self._auth_lock:
+            return self._credential_binding
 
     @property
     def environment(self) -> AliceBlueEnvironment:
@@ -393,21 +436,27 @@ class AliceBlueRequestData(Feed, RestFeedMixin):
 
     @property
     def user_id(self) -> str:
-        return get_effective_user_id(self._credential_binding)
+        with self._auth_lock:
+            return get_effective_user_id(self._credential_binding)
 
     @property
     def device_id(self) -> str:
-        raw = str(
-            self._credential_binding.public_metadata.get("device_id") or "bt_api_aliceblue"
-        ).strip()
-        return validate_no_control_chars(raw[:98], field_name="deviceId")
+        with self._auth_lock:
+            raw = str(
+                self._credential_binding.public_metadata.get("device_id") or "bt_api_aliceblue"
+            )
+        validated = validate_no_control_chars(raw, field_name="deviceId").strip()
+        return (validated or "bt_api_aliceblue")[:98]
 
     def has_credentials(self) -> bool:
         if self._is_closed:
             return False
+        with self._auth_lock:
+            binding = self._credential_binding
+            issued_at = self._token_issued_at_utc
         return has_usable_aliceblue_session(
-            self._credential_binding,
-            issued_at_utc=self._token_issued_at_utc,
+            binding,
+            issued_at_utc=issued_at,
             now_utc=datetime.now(UTC),
         )
 
@@ -427,17 +476,28 @@ class AliceBlueRequestData(Feed, RestFeedMixin):
         self.http_engine.close()
         self.contract_master_engine.close()
         with self._async_engine_lock:
-            async_engine = self._async_http_engine
+            engines = [
+                eng
+                for eng in (self._async_http_engine, self._async_contract_master_engine)
+                if eng is not None
+            ]
             self._async_http_engine = None
-        if async_engine is not None:
+            self._async_contract_master_engine = None
+        if engines:
             running_loop: asyncio.AbstractEventLoop | None = None
             with contextlib.suppress(RuntimeError):
                 running_loop = asyncio.get_running_loop()
             if running_loop is not None and running_loop.is_running():
-                running_loop.create_task(async_engine.aclose())
+                for eng in engines:
+                    running_loop.create_task(eng.aclose())
             else:
+
+                async def _close_all() -> None:
+                    for eng in engines:
+                        await eng.aclose()
+
                 with contextlib.suppress(Exception):
-                    asyncio.run(async_engine.aclose())
+                    asyncio.run(_close_all())
         super().disconnect()
 
     async def aclose(self) -> None:
@@ -446,10 +506,15 @@ class AliceBlueRequestData(Feed, RestFeedMixin):
         self.http_engine.close()
         self.contract_master_engine.close()
         with self._async_engine_lock:
-            async_engine = self._async_http_engine
+            engines = [
+                eng
+                for eng in (self._async_http_engine, self._async_contract_master_engine)
+                if eng is not None
+            ]
             self._async_http_engine = None
-        if async_engine is not None:
-            await async_engine.aclose()
+            self._async_contract_master_engine = None
+        for eng in engines:
+            await eng.aclose()
         super().disconnect()
 
     def push_data_to_queue(self, data: Any) -> bool:
@@ -517,8 +582,10 @@ class AliceBlueRequestData(Feed, RestFeedMixin):
             tracker.entered = True
 
     def _build_headers(self, *, include_authorization: bool = True) -> dict[str, str]:
+        with self._auth_lock:
+            binding = self._credential_binding
         return build_aliceblue_headers(
-            self._credential_binding,
+            binding,
             include_authorization=include_authorization,
             user_agent=self._user_agent,
         )
@@ -638,6 +705,7 @@ class AliceBlueRequestData(Feed, RestFeedMixin):
         operation_kind: OperationKind = "read",
         include_authorization: bool = True,
         client_order_id: str | None = None,
+        use_contract_master_host: bool = False,
         timeout_sec: float | None = None,
         max_retries: int | None = None,
         normalize_func: Callable[[Any, dict[str, Any]], Any] | None = None,
@@ -668,7 +736,11 @@ class AliceBlueRequestData(Feed, RestFeedMixin):
             encoding="json" if resolved_method.upper() != "GET" else "query",
             signed=False,
         )
-        async_engine = self.async_http_engine
+        async_engine = (
+            self.async_contract_master_engine
+            if use_contract_master_host
+            else self.async_http_engine
+        )
         self._mark_wire_entered()
         if eff_timeout is None and eff_retries is None:
             raw_resp = await async_engine.request(
@@ -679,24 +751,25 @@ class AliceBlueRequestData(Feed, RestFeedMixin):
                 client_order_id=client_order_id,
             )
         else:
-            client = async_engine._get_client()
-            prev_timeout = client.timeout
-            prev_retries = async_engine.max_read_retries
-            try:
-                if eff_timeout is not None:
-                    client.timeout = httpx.Timeout(eff_timeout)
-                if eff_retries is not None:
-                    async_engine.max_read_retries = eff_retries
-                raw_resp = await async_engine.request(
-                    spec,
-                    params=params,
-                    body=encoded_body,
-                    headers=headers,
-                    client_order_id=client_order_id,
-                )
-            finally:
-                client.timeout = prev_timeout
-                async_engine.max_read_retries = prev_retries
+            async with self._get_async_override_lock():
+                client = async_engine._get_client()
+                prev_timeout = client.timeout
+                prev_retries = async_engine.max_read_retries
+                try:
+                    if eff_timeout is not None:
+                        client.timeout = httpx.Timeout(eff_timeout)
+                    if eff_retries is not None:
+                        async_engine.max_read_retries = eff_retries
+                    raw_resp = await async_engine.request(
+                        spec,
+                        params=params,
+                        body=encoded_body,
+                        headers=headers,
+                        client_order_id=client_order_id,
+                    )
+                finally:
+                    client.timeout = prev_timeout
+                    async_engine.max_read_retries = prev_retries
         merged_extra: dict[str, Any] = {
             "exchange_name": self.exchange_name,
             "asset_type": self.asset_type,
@@ -705,6 +778,24 @@ class AliceBlueRequestData(Feed, RestFeedMixin):
             **(dict(extra_data) if extra_data else {}),
         }
         return RequestData(raw_resp, merged_extra, normalize_func=normalize_func)
+
+    @staticmethod
+    def _read_bounded_stream_preview(resp: httpx.Response, *, max_bytes: int = 512) -> str:
+        preview_chunks: list[bytes] = []
+        collected = 0
+        for chunk in resp.iter_bytes():
+            if not chunk:
+                continue
+            remaining = max_bytes - collected
+            if remaining <= 0:
+                break
+            take = chunk[:remaining]
+            preview_chunks.append(take)
+            collected += len(take)
+            if collected >= max_bytes:
+                break
+        encoding = resp.encoding or "utf-8"
+        return b"".join(preview_chunks).decode(encoding, errors="replace")
 
     def request_contract_master_csv(
         self,
@@ -736,13 +827,24 @@ class AliceBlueRequestData(Feed, RestFeedMixin):
         client = self.contract_master_engine._get_client()
         with client.stream("GET", path, headers=headers, timeout=eff_timeout) as resp:
             if resp.status_code == 429:
-                body_preview = b"".join(resp.iter_bytes()).decode("utf-8", errors="replace")[:512]
+                body_preview = redact_aliceblue_sensitive_data(
+                    self._read_bounded_stream_preview(resp, max_bytes=512),
+                    self.credential_binding,
+                )
                 raise UnifiedRateLimitError(venue="ALICEBLUE", response=body_preview)
-            if resp.status_code >= 400:
+            if resp.status_code != 200:
+                err_preview = redact_aliceblue_sensitive_data(
+                    self._read_bounded_stream_preview(resp, max_bytes=256),
+                    self.credential_binding,
+                )
+                suffix = f": {err_preview}" if err_preview.strip() else ""
                 raise RequestFailedError(
                     venue="ALICEBLUE",
                     status_code=resp.status_code,
-                    message=f"Contract Master CSV GET {path} failed with HTTP {resp.status_code}",
+                    message=(
+                        f"Contract Master CSV GET {path} failed with HTTP "
+                        f"{resp.status_code}{suffix}"
+                    ),
                 )
             content_len_hdr = resp.headers.get("content-length", "").strip()
             if content_len_hdr.isdigit() and int(content_len_hdr) > MAX_CONTRACT_MASTER_CSV_BYTES:
@@ -768,10 +870,11 @@ class AliceBlueRequestData(Feed, RestFeedMixin):
     # ------------------------------------------------------------------
     def get_sso_login_url(self) -> str:
         """Return official Aliceblue SSO redirect URL (`https://ant.aliceblueonline.com/?appcode=...`)."""
-        if not self._credential_binding.api_key:
+        binding = self.credential_binding
+        if not binding.api_key:
             raise ContractError("[ALICEBLUE] app_code (api_key) is required for SSO login URL")
         return build_sso_login_url(
-            self._credential_binding.api_key,
+            binding.api_key,
             environment=self._environment,
             custom_rest_url=(self._profile.rest_base_url if self._environment != "live" else None),
         )
@@ -790,34 +893,48 @@ class AliceBlueRequestData(Feed, RestFeedMixin):
         auth_code: str | None = None,
         order_token: str | None = None,
     ) -> None:
-        extra = dict(self._credential_binding.extra_secrets)
-        pub = dict(self._credential_binding.public_metadata)
-        if user_session is not None and user_session.strip():
-            tok = user_session.strip()
-            if tok.lower().startswith("bearer "):
-                tok = tok[7:].strip()
-            extra["user_session"] = tok
-            self._token_issued_at_utc = datetime.now(UTC)
-        if auth_code is not None and auth_code.strip():
-            extra["auth_code"] = auth_code.strip()
-        if order_token is not None and order_token.strip():
-            extra["order_token"] = order_token.strip()
-        if user_id is not None and user_id.strip():
-            pub["user_id"] = user_id.strip()
+        if user_session is not None:
+            validate_no_control_chars(user_session, field_name="userSession")
+        if auth_code is not None:
+            validate_no_control_chars(auth_code, field_name="authCode")
+        if order_token is not None:
+            validate_no_control_chars(order_token, field_name="orderToken")
+        if user_id is not None:
+            validate_no_control_chars(user_id, field_name="userId")
 
-        self._credential_binding = CredentialBinding(
-            venue="ALICEBLUE",
-            api_key=self._credential_binding.api_key,
-            api_secret=self._credential_binding.api_secret,
-            passphrase=self._credential_binding.passphrase,
-            extra_secrets=extra,
-            public_metadata=pub,
-        )
-        self.http_engine.binding = self._credential_binding
-        self.contract_master_engine.binding = self._credential_binding
-        with self._async_engine_lock:
-            if self._async_http_engine is not None:
-                self._async_http_engine.binding = self._credential_binding
+        with self._auth_lock:
+            cur = self._credential_binding
+            extra = dict(cur.extra_secrets)
+            pub = dict(cur.public_metadata)
+            if user_session is not None and user_session.strip():
+                tok = user_session.strip()
+                if tok.lower().startswith("bearer "):
+                    tok = tok[7:].strip()
+                extra["user_session"] = tok
+                self._token_issued_at_utc = datetime.now(UTC)
+            if auth_code is not None and auth_code.strip():
+                extra["auth_code"] = auth_code.strip()
+            if order_token is not None and order_token.strip():
+                extra["order_token"] = order_token.strip()
+            if user_id is not None and user_id.strip():
+                pub["user_id"] = user_id.strip()
+
+            new_binding = CredentialBinding(
+                venue="ALICEBLUE",
+                api_key=cur.api_key,
+                api_secret=cur.api_secret,
+                passphrase=cur.passphrase,
+                extra_secrets=extra,
+                public_metadata=pub,
+            )
+            self._credential_binding = new_binding
+            self.http_engine.binding = new_binding
+            self.contract_master_engine.binding = new_binding
+            with self._async_engine_lock:
+                if self._async_http_engine is not None:
+                    self._async_http_engine.binding = new_binding
+                if self._async_contract_master_engine is not None:
+                    self._async_contract_master_engine.binding = new_binding
 
     def create_session(
         self,
@@ -827,9 +944,10 @@ class AliceBlueRequestData(Feed, RestFeedMixin):
         api_secret: str | None = None,
     ) -> RequestData:
         """Exchange `SHA-256(userId+authCode+apiSecret)` via `vendor/getUserDetails`."""
-        uid = user_id or self.user_id
-        acode = auth_code or str(self._credential_binding.extra_secrets.get("auth_code") or "")
-        sec = api_secret or (self._credential_binding.api_secret or "")
+        binding = self.credential_binding
+        uid = user_id or get_effective_user_id(binding)
+        acode = auth_code or str(binding.extra_secrets.get("auth_code") or "")
+        sec = api_secret or (binding.api_secret or "")
         body = build_session_exchange_payload(
             user_id=uid,
             auth_code=acode,

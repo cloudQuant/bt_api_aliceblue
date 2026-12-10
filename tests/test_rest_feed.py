@@ -455,3 +455,134 @@ def test_bhs08_strict_make_order_bool_guards_ec089_and_timestamp_overflow() -> N
             assert parsed.tzinfo is not None
     finally:
         feed.disconnect()
+
+
+def test_ocr04_async_budget_lock_contract_master_host_auth_lock_and_csv_429_302_guards() -> None:
+    import threading
+
+    from bt_api_base.exceptions import RequestFailedError
+
+    # 1. Concurrent async_request calls with distinct timeout_sec/max_retries overrides
+    #    MUST NOT corrupt client.timeout / max_read_retries, and use_contract_master_host routes
+    #    to async_contract_master_engine.
+    observed_timeouts: list[float | None] = []
+    cm_hosts: list[str] = []
+
+    async def _async_handler(request: httpx.Request) -> httpx.Response:
+        await asyncio.sleep(0.01)
+        if request.url.path == "/restpy/contract_master":
+            cm_hosts.append(request.url.host)
+            return httpx.Response(200, json={"NSE": [{"exch": "NSE", "token": "22"}]})
+        return httpx.Response(
+            200,
+            json={"status": "Ok", "result": [{"clientId": DEMO_USER_ID}]},
+        )
+
+    cm_url = "https://cm-sandbox.aliceblue.example"
+    feed = AliceBlueRequestDataStock(
+        environment="sandbox",
+        custom_rest_url=SANDBOX_TEST_BASE_URL,
+        custom_contract_master_url=cm_url,
+        api_key=DEMO_APP_CODE,
+        api_secret=DEMO_API_SECRET,
+        user_id=DEMO_USER_ID,
+        user_session=DEMO_USER_SESSION,
+        timeout_sec=9.5,
+        max_read_retries=2,
+        transport=build_aliceblue_mock_transport(),
+        async_transport=httpx.MockTransport(_async_handler),
+    )
+
+    async def _run_concurrent_overrides() -> None:
+        r1, r2, r_cm = await asyncio.gather(
+            feed.async_request("get_profile", timeout_sec=1.5, max_retries=0),
+            feed.async_request("get_profile", timeout_sec=4.5, max_retries=1),
+            feed.async_request(
+                "get_contract_master_json",
+                params={"exch": "NSE"},
+                include_authorization=False,
+                use_contract_master_host=True,
+            ),
+        )
+        assert r1.get_input_data()["status"] == "Ok"
+        assert r2.get_input_data()["status"] == "Ok"
+        assert "NSE" in r_cm.get_input_data()
+        client = feed.async_http_engine._get_client()
+        observed_timeouts.append(client.timeout.read)
+        assert feed.async_http_engine.max_read_retries == 2
+        await feed.aclose()
+
+    asyncio.run(_run_concurrent_overrides())
+    assert observed_timeouts == [9.5]
+    assert cm_hosts == ["cm-sandbox.aliceblue.example"]
+
+    # 2. _update_session_credentials rejects CRLF before .strip() and is thread-safe
+    auth_feed = _make_sandbox_feed()
+    try:
+        for bad_secret in (f"{DEMO_USER_SESSION}\r\n", f"\n{DEMO_USER_SESSION}", "bad\x00uid"):
+            with pytest.raises(ContractError, match="control character"):
+                auth_feed._update_session_credentials(user_session=bad_secret)
+        with pytest.raises(ContractError, match="control character"):
+            auth_feed._update_session_credentials(user_id="912444\r\n")
+
+        errs: list[Exception] = []
+
+        def _reader_writer(idx: int) -> None:
+            try:
+                for _ in range(25):
+                    _ = auth_feed.has_credentials()
+                    _ = auth_feed._build_headers()
+                    auth_feed._update_session_credentials(user_id=f"9124{idx:02d}")
+            except Exception as exc:  # pragma: no cover
+                errs.append(exc)
+
+        threads = [threading.Thread(target=_reader_writer, args=(i,)) for i in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        assert errs == []
+    finally:
+        auth_feed.disconnect()
+
+    # 3. request_contract_master_csv bounds HTTP 429 preview stream reads & rejects HTTP 302
+    from collections.abc import Iterator
+
+    chunks_yielded_429 = 0
+
+    def _csv_429_and_302_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal chunks_yielded_429
+        if request.url.path.endswith("/NSE.csv"):
+
+            def _huge_429_stream() -> Iterator[bytes]:
+                for _ in range(100):
+                    nonlocal chunks_yielded_429
+                    chunks_yielded_429 += 1
+                    yield b"R" * 1024
+
+            return httpx.Response(429, content=_huge_429_stream())
+        if request.url.path.endswith("/NFO.csv"):
+            return httpx.Response(
+                302,
+                headers={"Location": "https://login.example/redirect"},
+                content=b"Redirecting...",
+            )
+        return httpx.Response(404)
+
+    csv_guard_feed = AliceBlueRequestDataStock(
+        environment="sandbox",
+        custom_rest_url=SANDBOX_TEST_BASE_URL,
+        custom_contract_master_url=SANDBOX_TEST_BASE_URL,
+        user_session=DEMO_USER_SESSION,
+        transport=httpx.MockTransport(_csv_429_and_302_handler),
+    )
+    try:
+        with pytest.raises(UnifiedRateLimitError):
+            csv_guard_feed.request_contract_master_csv("NSE")
+        # Bounded preview read MUST stop after 1 chunk (1024 >= 512), never draining all 100 chunks!
+        assert chunks_yielded_429 <= 2
+
+        with pytest.raises(RequestFailedError, match="HTTP 302"):
+            csv_guard_feed.request_contract_master_csv("NFO")
+    finally:
+        csv_guard_feed.disconnect()
