@@ -435,3 +435,205 @@ def test_bhs03_nested_result_error_html_4xx_unknown_tag_eviction_and_terminal_gu
         assert len(recorded) == 0
     finally:
         guard_feed.disconnect()
+
+
+def test_ocr03_amend_zero_negative_price_sl_trigger_preservation_and_cancel_symbol_guards() -> None:
+    import json
+
+    from bt_api_base.contracts.errors import ContractError
+
+    from bt_api_aliceblue.direct_write_provider import project_aliceblue_order_snapshot
+    from bt_api_aliceblue.symbol_codec import AliceBlueSymbolCodec
+
+    recorded: list[httpx.Request] = []
+    feed = AliceBlueRequestDataStock(
+        environment="sandbox",
+        custom_rest_url=SANDBOX_TEST_BASE_URL,
+        user_id=DEMO_USER_ID,
+        user_session=DEMO_USER_SESSION,
+        transport=build_aliceblue_mock_transport(recorded_requests=recorded),
+    )
+    nifty_spec = InstrumentSpec(
+        instrument_id=InstrumentId(
+            venue="ALICEBLUE",
+            market_type="STK",
+            canonical_symbol="NFO:54957",
+            native_symbol="54957",
+        ),
+        native_quantity_unit="shares",
+        tick_size=Decimal("0.05"),
+        lot_size=Decimal("50"),
+        min_qty=Decimal("50"),
+        max_qty=Decimal("1000"),
+    )
+    writer = AliceBlueDirectWriteProvider(
+        feed,
+        spec_resolver=lambda sym: nifty_spec if sym == "NFO:54957" else None,
+    )
+    try:
+        # 1. Direct feed.modify_order rejects zero/negative price, zero SL trigger, and >98 deviceId
+        with pytest.raises(ContractError, match="EC950/EC958"):
+            feed.modify_order(
+                broker_order_id="26081900044170",
+                quantity=10,
+                order_type="LIMIT",
+                price=0,
+            )
+        with pytest.raises(ContractError, match="EC950/EC958"):
+            feed.modify_order(
+                broker_order_id="26081900044170",
+                quantity=10,
+                order_type="LIMIT",
+                price=Decimal("-100.00"),
+            )
+        with pytest.raises(ContractError, match="EC951/EC960"):
+            feed.modify_order(
+                broker_order_id="26081900044170",
+                quantity=10,
+                order_type="SL",
+                price=Decimal("100.00"),
+                sl_trigger_price=0,
+            )
+        with pytest.raises(ContractError, match="EC813"):
+            feed.modify_order(
+                broker_order_id="26081900044170",
+                quantity=10,
+                order_type="LIMIT",
+                price=Decimal("100.00"),
+                device_id="D" * 99,
+            )
+        assert len(recorded) == 0
+
+        # 2. Place a STOP_LIMIT (SL) order: sl_trigger_price persisted & preserved on partial amend
+        g_sl = _issue_grant(writer, intent_id="i-sl-1", client_order_id="c-sl-1")
+        sl_req = OrderRequest(
+            symbol="NFO:54957",
+            side=OrderSide.BUY,
+            order_type=OrderType.STOP_LIMIT,
+            quantity=Decimal("50"),
+            quantity_unit="shares",
+            price=Decimal("85.00"),
+            stop_price=Decimal("84.50"),
+            client_order_id="c-sl-1",
+        )
+        out_sl = writer.send_single_write(g_sl, "place_order", sl_req)
+        assert out_sl.status == WriteStatus.SENT
+        assert out_sl.order is not None
+        assert out_sl.order.venue_extensions["sl_trigger_price"] == "84.50"
+        assert len(recorded) == 1
+
+        # Zero / negative new_price on amend MUST be DEFINITE_REJECT (EC958), never sent!
+        for bad_px in (Decimal("0"), Decimal("-85.00")):
+            g_bad_px = _issue_grant(
+                writer, intent_id=f"i-badpx-{bad_px}", client_order_id=f"c-badpx-{bad_px}"
+            )
+            out_bad_px = writer.send_single_write(
+                g_bad_px,
+                "amend_order",
+                AmendOrderRequest(
+                    symbol="NFO:54957",
+                    client_order_id="c-sl-1",
+                    new_price=bad_px,
+                ),
+            )
+            assert out_bad_px.status == WriteStatus.DEFINITE_REJECT
+            assert out_bad_px.error_code == "EC958"
+            assert len(recorded) == 1
+
+        # Max-qty exceeded (EC948), non-tick trigger (EC959), and bool disclosed_quantity (EC981)
+        g_maxq = _issue_grant(writer, intent_id="i-maxq", client_order_id="c-maxq")
+        out_maxq = writer.send_single_write(
+            g_maxq,
+            "amend_order",
+            AmendOrderRequest(
+                symbol="NFO:54957",
+                client_order_id="c-sl-1",
+                new_quantity=Decimal("1050"),
+                quantity_unit="shares",
+            ),
+        )
+        assert out_maxq.status == WriteStatus.DEFINITE_REJECT
+        assert out_maxq.error_code == "EC948"
+
+        g_bad_trig = _issue_grant(writer, intent_id="i-trig-tick", client_order_id="c-trig-tick")
+        out_bad_trig = writer.send_single_write(
+            g_bad_trig,
+            "amend_order",
+            AmendOrderRequest(
+                symbol="NFO:54957",
+                client_order_id="c-sl-1",
+                new_price=Decimal("85.00"),
+                venue_extensions={"sl_trigger_price": "84.53"},
+            ),
+        )
+        assert out_bad_trig.status == WriteStatus.DEFINITE_REJECT
+        assert out_bad_trig.error_code == "EC959"
+
+        g_bool_disc = _issue_grant(writer, intent_id="i-disc", client_order_id="c-disc")
+        out_bool_disc = writer.send_single_write(
+            g_bool_disc,
+            "amend_order",
+            AmendOrderRequest(
+                symbol="NFO:54957",
+                client_order_id="c-sl-1",
+                new_price=Decimal("85.00"),
+                venue_extensions={"disclosed_quantity": True},
+            ),
+        )
+        assert out_bool_disc.status == WriteStatus.DEFINITE_REJECT
+        assert out_bool_disc.error_code == "EC981"
+        assert len(recorded) == 1
+
+        # Partial quantity-only amend on SL order preserves `slTriggerPrice=84.5` on wire!
+        g_amend_sl = _issue_grant(writer, intent_id="i-sl-2", client_order_id="c-sl-2")
+        out_amend_sl = writer.send_single_write(
+            g_amend_sl,
+            "amend_order",
+            AmendOrderRequest(
+                symbol="NFO:54957",
+                client_order_id="c-sl-1",
+                new_quantity=Decimal("100"),
+                quantity_unit="shares",
+            ),
+        )
+        assert out_amend_sl.status == WriteStatus.SENT
+        assert out_amend_sl.order is not None
+        assert out_amend_sl.order.order_type == OrderType.STOP_LIMIT
+        assert out_amend_sl.order.venue_extensions["sl_trigger_price"] == "84.50"
+        modify_wire = json.loads(recorded[-1].content.decode("utf-8"))
+        assert modify_wire["orderType"] == "SL"
+        assert modify_wire["price"] == 85
+        assert modify_wire["slTriggerPrice"] == 84.5
+
+        # 3. Untracked cancel_order with empty/invalid symbol rejects pre-wire (EC980, no "NSE:22"!)
+        before_cancel = len(recorded)
+        g_untracked = _issue_grant(writer, intent_id="i-can-bad", client_order_id="c-can-bad")
+        out_untracked = writer.send_single_write(
+            g_untracked,
+            "cancel_order",
+            CancelOrderRequest(symbol="", order_id="9999999999"),
+        )
+        assert out_untracked.status == WriteStatus.DEFINITE_REJECT
+        assert out_untracked.error_code == "EC980"
+        assert len(recorded) == before_cancel
+
+        # 4. project_aliceblue_order_snapshot ignores `instrumentId=True` and complexity `orderType`
+        proj = project_aliceblue_order_snapshot(
+            {
+                "exchange": "NSE",
+                "instrumentId": True,
+                "brokerOrderId": "777",
+                "orderType": "REGULAR",
+                "priceType": "MKT",
+                "slTriggerPrice": "1340.25",
+            },
+            route="ALICEBLUE___STK",
+            account_id=DEMO_USER_ID,
+            codec=AliceBlueSymbolCodec("STK"),
+            symbol_fallback="NSE:22",
+        )
+        assert proj.symbol == "NSE:22"
+        assert proj.order_type == OrderType.MARKET
+        assert proj.venue_extensions["sl_trigger_price"] == "1340.25"
+    finally:
+        feed.disconnect()

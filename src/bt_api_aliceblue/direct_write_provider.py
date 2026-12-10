@@ -56,7 +56,7 @@ from bt_api_base.contracts.write_safety import (
 from bt_api_base.error import UnifiedRateLimitError
 from bt_api_base.exceptions import RequestFailedError
 
-from bt_api_aliceblue.containers import extract_aliceblue_order_row
+from bt_api_aliceblue.containers import clean_token_id, extract_aliceblue_order_row
 from bt_api_aliceblue.errors import (
     classify_aliceblue_error,
     extract_aliceblue_error_from_exception,
@@ -65,6 +65,7 @@ from bt_api_aliceblue.errors import (
 )
 from bt_api_aliceblue.feeds.stock import AliceBlueRequestDataStock
 from bt_api_aliceblue.normalization import (
+    ALICEBLUE_MAX_ORDER_QUANTITY,
     derive_aliceblue_order_tag,
     parse_aliceblue_timestamp_utc,
     resolve_order_quantity,
@@ -167,17 +168,40 @@ def map_aliceblue_lifecycle_status(
     return OrderLifecycleStatus.SUBMITTED if is_place_ack else OrderLifecycleStatus.OPEN
 
 
+_COMPLEXITY_NAMES: frozenset[str] = frozenset({"REGULAR", "AMO", "CO", "BO", "OCO"})
+
+
+def _resolve_raw_order_type(row: Mapping[str, Any]) -> Any:
+    ot = row.get("orderType")
+    if ot is not None and str(ot).strip().upper() in _COMPLEXITY_NAMES:
+        return row.get("priceType") or row.get("prctyp") or ot
+    return ot or row.get("priceType") or row.get("prctyp")
+
+
 def _map_order_type(raw_type: Any, fallback: OrderType | None = None) -> OrderType:
     text = str(raw_type or "").strip().upper()
-    if text in {"LIMIT", "L"}:
+    if text in {"LIMIT", "L", "LMT"}:
         return OrderType.LIMIT
     if text in {"MARKET", "MKT", "M"}:
         return OrderType.MARKET
-    if text in {"SL", "STOP_LIMIT", "STOPLOSS"}:
+    if text in {"SL", "SL-LMT", "STOP_LIMIT", "STOPLOSS"}:
         return OrderType.STOP_LIMIT
-    if text in {"SLM", "SL-M", "STOP_MARKET"}:
+    if text in {"SLM", "SL-M", "SL-MKT", "STOP_MARKET"}:
         return OrderType.STOP_MARKET
     return fallback if fallback is not None else OrderType.LIMIT
+
+
+def _parse_disclosed_qty(raw: Any) -> int:
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return 0
+    if isinstance(raw, bool):
+        raise ContractError("[ALICEBLUE] disclosed_quantity must not be bool (EC981)")
+    dec = to_decimal(raw, default=None)
+    if dec < Decimal("0") or dec != dec.to_integral_value():
+        raise ContractError(
+            f"[ALICEBLUE] disclosed_quantity must be a non-negative integer (EC981), got {raw!r}"
+        )
+    return int(dec)
 
 
 def project_aliceblue_order_snapshot(
@@ -195,6 +219,7 @@ def project_aliceblue_order_snapshot(
     fallback_qty: Decimal | None = None,
     fallback_quantity_unit: QuantityUnit = "shares",
     fallback_price: Decimal | None = None,
+    fallback_stop_price: Decimal | None = None,
     fallback_filled_qty: Decimal | None = None,
     fallback_avg_fill_price: Decimal | None = None,
     position_effect: PositionEffect = PositionEffect.AUTO,
@@ -204,10 +229,9 @@ def project_aliceblue_order_snapshot(
     """Project an Aliceblue order ack, orderbook row, or WS `om` frame into an `OrderSnapshot`."""
     row = extract_aliceblue_order_row(payload, target_order_id=fallback_order_id)
     exch = str(row.get("exchange") or row.get("exch") or "").strip().upper()
-    inst_id = row.get("instrumentId") or row.get("token")
-    raw_sym = (
-        f"{exch}:{inst_id}" if (exch and inst_id not in (None, "", 0, "0")) else symbol_fallback
-    )
+    raw_inst = row.get("instrumentId") if row.get("instrumentId") is not None else row.get("token")
+    inst_id = clean_token_id(raw_inst)
+    raw_sym = f"{exch}:{inst_id}" if (exch and inst_id is not None) else symbol_fallback
     try:
         canon_sym = codec.to_canonical_symbol(raw_sym)
     except Exception:
@@ -236,10 +260,7 @@ def project_aliceblue_order_snapshot(
     else:
         side = fallback_side
 
-    o_type = _map_order_type(
-        row.get("orderType") or row.get("priceType") or row.get("prctyp"),
-        fallback_order_type,
-    )
+    o_type = _map_order_type(_resolve_raw_order_type(row), fallback_order_type)
 
     raw_orig = row.get("quantity") if row.get("quantity") is not None else row.get("qty")
     orig_qty = (
@@ -267,6 +288,23 @@ def project_aliceblue_order_snapshot(
             price = px_dec
     if price is None and fallback_price is not None and fallback_price > Decimal("0"):
         price = fallback_price
+
+    stop_price: Decimal | None = None
+    raw_trig = (
+        row.get("slTriggerPrice")
+        if row.get("slTriggerPrice") is not None
+        else (row.get("triggerPrice") if row.get("triggerPrice") is not None else row.get("trgprc"))
+    )
+    if raw_trig is not None:
+        trig_dec = to_decimal(raw_trig, "0")
+        if trig_dec > Decimal("0"):
+            stop_price = trig_dec
+    if (
+        stop_price is None
+        and fallback_stop_price is not None
+        and fallback_stop_price > Decimal("0")
+    ):
+        stop_price = fallback_stop_price
 
     avg_fill_px: Decimal | None = None
     raw_avg = (
@@ -327,6 +365,8 @@ def project_aliceblue_order_snapshot(
         extensions["order_complexity"] = str(row["orderComplexity"]).strip().upper()
     if row.get("validity") or row.get("ret"):
         extensions["validity"] = str(row.get("validity") or row.get("ret")).strip().upper()
+    if stop_price is not None:
+        extensions["sl_trigger_price"] = str(stop_price)
     if tag_val:
         extensions["order_tag"] = tag_val
     if row.get("rejectionReason") or row.get("rejreason"):
@@ -807,13 +847,29 @@ class AliceBlueDirectWriteProvider:
             )
             return self._reject(grant, native_id, err_code, exc)
 
-        px_err = self._validate_price_against_spec(request.price, request.stop_price, spec)
-        if px_err is not None:
-            return self._reject(grant, native_id, px_err[0], px_err[1])
+        if request.order_type in {OrderType.LIMIT, OrderType.STOP_LIMIT}:
+            if request.price is None:
+                return self._reject(
+                    grant,
+                    native_id,
+                    "EC950",
+                    f"'price' is required for {request.order_type.value} order",
+                )
+            if request.price <= Decimal("0"):
+                return self._reject(
+                    grant,
+                    native_id,
+                    "EC958",
+                    f"'price' must be > 0 for {request.order_type.value} ({request.price})",
+                )
 
         if request.order_type == OrderType.STOP_LIMIT:
             ab_otype = "SL"
-            trig_px = request.stop_price or to_decimal(ext.get("sl_trigger_price"), "0")
+            trig_px = (
+                request.stop_price
+                if request.stop_price is not None
+                else to_decimal(ext.get("sl_trigger_price"), "0")
+            )
             if trig_px <= Decimal("0"):
                 return self._reject(
                     grant,
@@ -823,7 +879,11 @@ class AliceBlueDirectWriteProvider:
                 )
         elif request.order_type == OrderType.STOP_MARKET:
             ab_otype = "SLM"
-            trig_px = request.stop_price or to_decimal(ext.get("sl_trigger_price"), "0")
+            trig_px = (
+                request.stop_price
+                if request.stop_price is not None
+                else to_decimal(ext.get("sl_trigger_price"), "0")
+            )
             if trig_px <= Decimal("0"):
                 return self._reject(
                     grant,
@@ -837,6 +897,19 @@ class AliceBlueDirectWriteProvider:
         else:
             ab_otype = "LIMIT"
             trig_px = Decimal("0")
+
+        px_err = self._validate_price_against_spec(
+            request.price if ab_otype in {"LIMIT", "SL"} else None,
+            trig_px if trig_px > Decimal("0") else None,
+            spec,
+        )
+        if px_err is not None:
+            return self._reject(grant, native_id, px_err[0], px_err[1])
+
+        try:
+            disc_qty = _parse_disclosed_qty(ext.get("disclosed_quantity", 0))
+        except ContractError as exc:
+            return self._reject(grant, native_id, "EC981", exc)
 
         validity = "IOC" if request.time_in_force == TimeInForce.IOC else "DAY"
         product = str(ext.get("product") or "LONGTERM").strip().upper()
@@ -853,11 +926,15 @@ class AliceBlueDirectWriteProvider:
                     sl_trigger_price=trig_px,
                     sl_leg_price=to_decimal(ext.get("sl_leg_price"), "0"),
                     target_leg_price=to_decimal(ext.get("target_leg_price"), "0"),
-                    trailing_sl_amount=str(ext.get("trailing_sl_amount", "")),
+                    trailing_sl_amount=(
+                        ""
+                        if ext.get("trailing_sl_amount") is None
+                        else str(ext.get("trailing_sl_amount"))
+                    ),
                     product=product,
                     order_complexity=complexity,
                     validity=validity,
-                    disclosed_quantity=int(ext.get("disclosed_quantity", 0)),
+                    disclosed_quantity=disc_qty,
                     market_protection_percent=str(ext.get("market_protection_percent", "")),
                     device_id=ext.get("device_id"),
                     algo_id=str(ext.get("algo_id", "")),
@@ -914,6 +991,7 @@ class AliceBlueDirectWriteProvider:
             fallback_qty=units_dec if request.quantity_unit != "lots" else request.quantity,
             fallback_quantity_unit=request.quantity_unit,
             fallback_price=request.price,
+            fallback_stop_price=trig_px if trig_px > Decimal("0") else None,
             fallback_filled_qty=Decimal("0"),
             position_effect=request.position_effect,
             force_status=OrderLifecycleStatus.SUBMITTED,
@@ -990,7 +1068,11 @@ class AliceBlueDirectWriteProvider:
         ext = request.venue_extensions
 
         remote_row: Mapping[str, Any] = {}
-        if prior is None and (request.new_price is None or request.new_quantity is None):
+        if prior is None and (
+            request.new_price is None
+            or request.new_quantity is None
+            or ext.get("sl_trigger_price") is None
+        ):
             try:
                 hist_resp = self._feed.get_order_history(target_oid, symbol=canon_sym)
                 hist_raw = hist_resp.get_input_data()
@@ -999,15 +1081,82 @@ class AliceBlueDirectWriteProvider:
             except Exception:
                 remote_row = {}
 
-        eff_price = (
+        otype = (
+            str(
+                ext.get("order_type")
+                or _resolve_raw_order_type(remote_row)
+                or (prior.order_type.value if prior is not None else "LIMIT")
+            )
+            .strip()
+            .upper()
+        )
+        if otype in {"STOP_LIMIT", "STOPLOSS", "SL-LMT"}:
+            otype = "SL"
+        elif otype in {"STOP_MARKET", "SL-M", "SL-MKT"}:
+            otype = "SLM"
+        elif otype in {"MKT", "M"}:
+            otype = "MARKET"
+        elif otype in {"L", "LMT"} or otype not in {"LIMIT", "MARKET", "SL", "SLM"}:
+            otype = "LIMIT"
+
+        eff_price: Decimal | None = (
             request.new_price
             if request.new_price is not None
             else (
                 prior.price
                 if (prior is not None and prior.price is not None)
-                else to_decimal(remote_row.get("price"), "0")
+                else (
+                    to_decimal(remote_row.get("price"), "0")
+                    if remote_row.get("price") is not None
+                    else None
+                )
             )
         )
+        if otype in {"LIMIT", "SL"}:
+            if eff_price is None:
+                return self._reject(
+                    grant,
+                    native_id,
+                    "EC950",
+                    f"'price' is required for {otype} amend_order",
+                )
+            if eff_price <= Decimal("0"):
+                return self._reject(
+                    grant,
+                    native_id,
+                    "EC958",
+                    f"'price' must be > 0 for {otype} amend_order, got {eff_price}",
+                )
+        eff_price_wire = eff_price if eff_price is not None else Decimal("0")
+
+        req_stop = getattr(request, "new_stop_price", None)
+        raw_ext_trig = ext.get("sl_trigger_price")
+        if req_stop is not None:
+            eff_trig = to_decimal(req_stop, "0")
+        elif raw_ext_trig is not None and str(raw_ext_trig).strip() != "":
+            eff_trig = to_decimal(raw_ext_trig, "0")
+        elif prior is not None and prior.venue_extensions.get("sl_trigger_price") is not None:
+            eff_trig = to_decimal(prior.venue_extensions.get("sl_trigger_price"), "0")
+        else:
+            remote_trig = (
+                remote_row.get("slTriggerPrice")
+                if remote_row.get("slTriggerPrice") is not None
+                else (
+                    remote_row.get("triggerPrice")
+                    if remote_row.get("triggerPrice") is not None
+                    else remote_row.get("trgprc")
+                )
+            )
+            eff_trig = to_decimal(remote_trig, "0") if remote_trig is not None else Decimal("0")
+
+        if otype in {"SL", "SLM"} and eff_trig <= Decimal("0"):
+            return self._reject(
+                grant,
+                native_id,
+                "EC951",
+                f"'slTriggerPrice' is required and must be > 0 for {otype} amend_order",
+            )
+
         eff_qty = (
             request.new_quantity
             if request.new_quantity is not None
@@ -1044,6 +1193,19 @@ class AliceBlueDirectWriteProvider:
                 )
             units_qty = int(eff_qty)
 
+        max_qty = (
+            spec.max_qty
+            if (spec is not None and spec.max_qty is not None and spec.max_qty > Decimal("0"))
+            else ALICEBLUE_MAX_ORDER_QUANTITY
+        )
+        if Decimal(units_qty) > max_qty:
+            return self._reject(
+                grant,
+                native_id,
+                "EC948",
+                f"Amended quantity {units_qty} exceeds max_qty {max_qty}",
+            )
+
         if prior is not None and prior.filled_quantity > Decimal("0"):
             prior_filled_units = (
                 prior.filled_quantity * lot_size
@@ -1058,25 +1220,18 @@ class AliceBlueDirectWriteProvider:
                     f"Amended quantity {units_qty} < already filled {prior_filled_units}",
                 )
 
-        px_err = self._validate_price_against_spec(eff_price, None, spec)
+        px_err = self._validate_price_against_spec(
+            eff_price if otype in {"LIMIT", "SL"} else None,
+            eff_trig if eff_trig > Decimal("0") else None,
+            spec,
+        )
         if px_err is not None:
             return self._reject(grant, native_id, px_err[0], px_err[1])
 
-        otype = (
-            str(
-                ext.get("order_type")
-                or remote_row.get("orderType")
-                or (prior.order_type.value if prior is not None else "LIMIT")
-            )
-            .strip()
-            .upper()
-        )
-        if otype == "STOP_LIMIT":
-            otype = "SL"
-        elif otype == "STOP_MARKET":
-            otype = "SLM"
-        elif otype not in {"LIMIT", "MARKET", "SL", "SLM"}:
-            otype = "LIMIT"
+        try:
+            disc_qty = _parse_disclosed_qty(ext.get("disclosed_quantity", 0))
+        except ContractError as exc:
+            return self._reject(grant, native_id, "EC981", exc)
 
         validity = (
             str(
@@ -1097,13 +1252,17 @@ class AliceBlueDirectWriteProvider:
                     broker_order_id=target_oid,
                     quantity=units_qty,
                     order_type=otype,
-                    price=eff_price,
+                    price=eff_price_wire,
                     validity=validity,
-                    sl_trigger_price=to_decimal(ext.get("sl_trigger_price"), "0"),
+                    sl_trigger_price=eff_trig,
                     sl_leg_price=to_decimal(ext.get("sl_leg_price"), "0"),
                     target_leg_price=to_decimal(ext.get("target_leg_price"), "0"),
-                    trailing_sl_amount=to_decimal(ext.get("trailing_sl_amount"), "0"),
-                    disclosed_quantity=int(ext.get("disclosed_quantity", 0)),
+                    trailing_sl_amount=(
+                        "0"
+                        if ext.get("trailing_sl_amount") in (None, "")
+                        else str(ext.get("trailing_sl_amount"))
+                    ),
+                    disclosed_quantity=disc_qty,
                     market_protection_percent=str(ext.get("market_protection_percent", "")),
                     device_id=ext.get("device_id"),
                     symbol=canon_sym,
@@ -1153,10 +1312,13 @@ class AliceBlueDirectWriteProvider:
             client_order_id=coid_out,
             strategy_id=strat_out,
             fallback_side=prior.side if prior is not None else OrderSide.BUY,
-            fallback_order_type=prior.order_type if prior is not None else OrderType.LIMIT,
+            fallback_order_type=_map_order_type(
+                otype, prior.order_type if prior is not None else OrderType.LIMIT
+            ),
             fallback_qty=eff_qty,
             fallback_quantity_unit=q_unit,
             fallback_price=eff_price,
+            fallback_stop_price=eff_trig if eff_trig > Decimal("0") else None,
             fallback_filled_qty=prior.filled_quantity if prior is not None else Decimal("0"),
             fallback_avg_fill_price=prior.avg_fill_price if prior is not None else None,
             position_effect=prior.position_effect if prior is not None else PositionEffect.AUTO,
@@ -1210,6 +1372,7 @@ class AliceBlueDirectWriteProvider:
             client_order_id=request.client_order_id,
             account_id=native_id.account_id,
         )
+        cancel_sym: str
         if prior is not None:
             if request.symbol and request.symbol.strip():
                 try:
@@ -1223,6 +1386,9 @@ class AliceBlueDirectWriteProvider:
                         "ORDER_SYMBOL_MISMATCH",
                         f"Cancel symbol {cancel_canon!r} != tracked order symbol {prior.symbol!r}",
                     )
+                cancel_sym = cancel_canon
+            else:
+                cancel_sym = prior.symbol
             if prior.status in _TERMINAL_STATUSES:
                 return self._reject(
                     grant,
@@ -1230,10 +1396,15 @@ class AliceBlueDirectWriteProvider:
                     "EC997",
                     f"Order {target_oid} is already {prior.status.value} and cannot be canceled",
                 )
+        else:
+            try:
+                cancel_sym = self._codec.to_canonical_symbol(request.symbol)
+            except ContractError as exc:
+                return self._reject(grant, native_id, "EC980", exc)
 
         with self._feed.track_wire_entry() as wire_state:
             try:
-                resp = self._feed.cancel_order(request.symbol, target_oid)
+                resp = self._feed.cancel_order(cancel_sym, target_oid)
             except (WriteAdmissionDeniedError, CapabilityNotSupportedError):
                 raise
             except AmbiguousWriteError as amb_exc:
@@ -1269,13 +1440,12 @@ class AliceBlueDirectWriteProvider:
             or (prior.strategy_id if prior is not None else None)
             or self.lookup_strategy_id(target_oid)
         )
-        sym_fb = prior.symbol if prior is not None else (request.symbol or "NSE:22")
         snap = project_aliceblue_order_snapshot(
             payload,
             route=self.route,
             account_id=native_id.account_id,
             codec=self._codec,
-            symbol_fallback=sym_fb,
+            symbol_fallback=cancel_sym,
             fallback_order_id=target_oid,
             client_order_id=coid_out,
             strategy_id=strat_out,
@@ -1284,6 +1454,13 @@ class AliceBlueDirectWriteProvider:
             fallback_qty=prior.quantity if prior is not None else Decimal("0"),
             fallback_quantity_unit=prior.quantity_unit if prior is not None else "shares",
             fallback_price=prior.price if prior is not None else None,
+            fallback_stop_price=(
+                to_decimal(prior.venue_extensions.get("sl_trigger_price"), "0")
+                if (
+                    prior is not None and prior.venue_extensions.get("sl_trigger_price") is not None
+                )
+                else None
+            ),
             fallback_filled_qty=prior.filled_quantity if prior is not None else Decimal("0"),
             fallback_avg_fill_price=prior.avg_fill_price if prior is not None else None,
             position_effect=prior.position_effect if prior is not None else PositionEffect.AUTO,

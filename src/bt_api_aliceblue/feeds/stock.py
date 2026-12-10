@@ -639,13 +639,19 @@ class AliceBlueRequestDataStock(AliceBlueRequestData):
         safe_tag = (
             derive_aliceblue_order_tag(None, explicit_tag=order_tag) if order_tag.strip() else ""
         )
-        trail_str = (
-            ""
-            if str(trailing_sl_amount).strip() == ""
-            else validate_no_control_chars(
-                str(trailing_sl_amount).strip(), field_name="trailingSlAmount"
+        if isinstance(trailing_sl_amount, bool):
+            raise ContractError("[ALICEBLUE] trailingSlAmount must not be bool (EC967)")
+        raw_trail = "" if trailing_sl_amount is None else str(trailing_sl_amount).strip()
+        if raw_trail == "":
+            trail_str = ""
+        else:
+            trail_dec = to_decimal(
+                validate_no_control_chars(raw_trail, field_name="trailingSlAmount"),
+                default=None,
             )
-        )
+            if trail_dec < Decimal("0"):
+                raise ContractError("[ALICEBLUE] trailingSlAmount cannot be negative (EC968)")
+            trail_str = raw_trail
         mkt_prot = validate_no_control_chars(
             str(market_protection_percent or "").strip(),
             field_name="marketProtectionPercent",
@@ -812,7 +818,7 @@ class AliceBlueRequestDataStock(AliceBlueRequestData):
         sl_trigger_price: Decimal | str | int | float = 0,
         sl_leg_price: Decimal | str | int | float = 0,
         target_leg_price: Decimal | str | int | float = 0,
-        trailing_sl_amount: Decimal | str | int | float = 0,
+        trailing_sl_amount: str | Decimal | int | float = 0,
         disclosed_quantity: int = 0,
         market_protection_percent: str = "",
         device_id: str | None = None,
@@ -830,6 +836,10 @@ class AliceBlueRequestDataStock(AliceBlueRequestData):
             otype = "SL"
         elif otype in {"STOP_MARKET", "SL-M"}:
             otype = "SLM"
+        elif otype in {"MKT", "M"}:
+            otype = "MARKET"
+        elif otype == "L":
+            otype = "LIMIT"
         if otype not in _VALID_ORDER_TYPES:
             raise ContractError(f"[ALICEBLUE] Invalid orderType {order_type!r} (EC930)")
 
@@ -841,19 +851,52 @@ class AliceBlueRequestDataStock(AliceBlueRequestData):
         )
         disc_qty = _validate_disclosed_quantity(disclosed_quantity, total_quantity=qty_int)
 
+        px_dec = to_decimal(price, default=None).quantize(Decimal("0.0001"))
+        trig_dec = to_decimal(sl_trigger_price, default=None).quantize(Decimal("0.0001"))
+        sl_leg_dec = to_decimal(sl_leg_price, default=None).quantize(Decimal("0.0001"))
+        tgt_leg_dec = to_decimal(target_leg_price, default=None).quantize(Decimal("0.0001"))
+
+        if otype in {"LIMIT", "SL"} and px_dec <= Decimal("0"):
+            raise ContractError(
+                f"[ALICEBLUE] {otype} modify_order requires price > 0 (EC950/EC958)"
+            )
+        if otype in {"SL", "SLM"} and trig_dec <= Decimal("0"):
+            raise ContractError(
+                f"[ALICEBLUE] {otype} modify_order requires slTriggerPrice > 0 (EC951/EC960)"
+            )
+
+        if isinstance(trailing_sl_amount, bool):
+            raise ContractError("[ALICEBLUE] trailingSlAmount must not be bool (EC967)")
+        raw_trail = "" if trailing_sl_amount is None else str(trailing_sl_amount).strip()
+        trail_dec = (
+            Decimal("0")
+            if raw_trail == ""
+            else to_decimal(
+                validate_no_control_chars(raw_trail, field_name="trailingSlAmount"),
+                default=None,
+            ).quantize(Decimal("0.0001"))
+        )
+        if trail_dec < Decimal("0"):
+            raise ContractError("[ALICEBLUE] trailingSlAmount cannot be negative (EC968)")
+
         dev_id = validate_no_control_chars(
             str(device_id if device_id is not None else self.device_id).strip(),
             field_name="deviceId",
         )
+        if not dev_id:
+            raise ContractError("[ALICEBLUE] deviceId cannot be empty (EC082)")
+        if len(dev_id) > ALICEBLUE_MAX_DEVICE_ID_LEN:
+            raise ContractError("[ALICEBLUE] deviceId cannot exceed 98 characters (EC813)")
+
         body: dict[str, Any] = {
             "brokerOrderId": boid,
             "quantity": qty_int,
             "orderType": otype,
-            "slTriggerPrice": _to_json_number(to_decimal(sl_trigger_price, default=None)),
-            "price": _to_json_number(to_decimal(price, default=None)),
-            "slLegPrice": _to_json_number(to_decimal(sl_leg_price, default=None)),
-            "trailingSlAmount": _to_json_number(to_decimal(trailing_sl_amount, default=None)),
-            "targetLegPrice": _to_json_number(to_decimal(target_leg_price, default=None)),
+            "slTriggerPrice": _to_json_number(trig_dec),
+            "price": _to_json_number(px_dec),
+            "slLegPrice": _to_json_number(sl_leg_dec),
+            "trailingSlAmount": _to_json_number(trail_dec),
+            "targetLegPrice": _to_json_number(tgt_leg_dec),
             "validity": val,
             "disclosedQuantity": disc_qty,
             "marketProtectionPercent": validate_no_control_chars(
