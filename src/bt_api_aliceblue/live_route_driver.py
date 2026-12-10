@@ -73,6 +73,7 @@ from bt_api_aliceblue.containers import (
     extract_result_rows,
     merge_noren_depth_frame,
 )
+from bt_api_aliceblue.containers.tickers import extract_aliceblue_ticker_row
 from bt_api_aliceblue.direct_write_provider import (
     AliceBlueDirectWriteProvider,
     map_aliceblue_lifecycle_status,
@@ -114,6 +115,7 @@ __all__ = [
 _K = TypeVar("_K")
 _T = TypeVar("_T")
 _MAX_SNAPSHOT_CACHE = 512
+_MAX_CACHED_SPECS = 50_000
 _HISTORY_LIFECYCLE_RANK: dict[OrderLifecycleStatus, int] = {
     OrderLifecycleStatus.EXECUTION_UNKNOWN: 0,
     OrderLifecycleStatus.SUBMITTED: 1,
@@ -303,7 +305,10 @@ class AliceBlueLiveRouteDriver(AliceBluePaperExecutionMixin):
                 "[ALICEBLUE] Live writes require options['allow_production_write']='true'"
             )
 
-        self._specs: dict[str, InstrumentSpec] = build_default_aliceblue_specs("STK")
+        default_specs = build_default_aliceblue_specs("STK")
+        self._default_spec_keys: frozenset[str] = frozenset(default_specs.keys())
+        self._max_cached_specs: int = _MAX_CACHED_SPECS
+        self._specs: OrderedDict[str, InstrumentSpec] = OrderedDict(default_specs)
         self._specs_loaded_exchanges: dict[str, float] = {}
         self._specs_ttl_sec: float = max(
             0.0, float(to_decimal(self._options.get("specs_cache_ttl_sec", "300"), "300"))
@@ -417,6 +422,19 @@ class AliceBlueLiveRouteDriver(AliceBluePaperExecutionMixin):
         while len(cache) > _MAX_SNAPSHOT_CACHE:
             cache.popitem(last=False)
 
+    def _put_spec_locked(self, canon: str, spec: InstrumentSpec) -> None:
+        self._specs[canon] = spec
+        self._specs.move_to_end(canon)
+        cap = max(len(self._default_spec_keys) + 16, int(self._max_cached_specs))
+        while len(self._specs) > cap:
+            evict_key = next(
+                (cand for cand in self._specs if cand not in self._default_spec_keys),
+                None,
+            )
+            if evict_key is None:
+                break
+            self._specs.pop(evict_key, None)
+
     def canonical_symbol(self, symbol: str) -> str:
         return self._codec.to_canonical_symbol(symbol)
 
@@ -424,6 +442,7 @@ class AliceBlueLiveRouteDriver(AliceBluePaperExecutionMixin):
         return self._codec.to_native_symbol(symbol)
 
     def subscribe_symbols_batch(self, symbols: Sequence[str]) -> tuple[str, ...]:
+        self._ensure_open()
         added: list[str] = []
         with self._lock:
             for sym in symbols:
@@ -463,6 +482,7 @@ class AliceBlueLiveRouteDriver(AliceBluePaperExecutionMixin):
 
     def ingest_noren_ws_frame(self, frame: Mapping[str, Any]) -> object | None:
         """Ingest an official NorenWS tick (`tk`/`tf`) or 5-level depth (`dk`/`df`) JSON frame."""
+        self._ensure_open()
         if not isinstance(frame, Mapping):
             return None
         msg_type = str(frame.get("t") or "").strip().lower()
@@ -572,6 +592,7 @@ class AliceBlueLiveRouteDriver(AliceBluePaperExecutionMixin):
         account_id: str | None = None,
     ) -> OrderSnapshot | None:
         """Ingest an OrderNotify WS `t='om'` frame, reconcile DirectWriter, and emit event."""
+        self._ensure_open()
         if not isinstance(frame, Mapping):
             return None
         msg_type = str(frame.get("t") or "").strip().lower()
@@ -629,6 +650,7 @@ class AliceBlueLiveRouteDriver(AliceBluePaperExecutionMixin):
     # Offline / Local Paper Deterministic Seeding Hooks
     # ------------------------------------------------------------------
     def seed_ticker(self, ticker: TickerSnapshot) -> None:
+        self._ensure_open()
         canon = self.canonical_symbol(ticker.symbol)
         if (
             ticker.bid_price is not None
@@ -660,6 +682,7 @@ class AliceBlueLiveRouteDriver(AliceBluePaperExecutionMixin):
             self._emit_event(strategy_scope=scope, payload=ev, allow_coalesce=False)
 
     def seed_orderbook(self, book: OrderBookSnapshot) -> None:
+        self._ensure_open()
         canon = self.canonical_symbol(book.symbol)
         normalized = OrderBookSnapshot(
             route=self.descriptor.route_key,
@@ -673,11 +696,13 @@ class AliceBlueLiveRouteDriver(AliceBluePaperExecutionMixin):
             self._cache_put_locked(self._books, canon, normalized)
 
     def seed_bars(self, symbol: str, timeframe: str, bars: Sequence[BarSnapshot]) -> None:
+        self._ensure_open()
         canon = self.canonical_symbol(symbol)
         with self._lock:
             self._cache_put_locked(self._bars, (canon, timeframe.strip().lower()), tuple(bars))
 
     def seed_balances(self, balances: Sequence[BalanceSnapshot]) -> None:
+        self._ensure_open()
         with self._lock:
             for b in balances:
                 if b.currency.upper() == "INR":
@@ -688,6 +713,7 @@ class AliceBlueLiveRouteDriver(AliceBluePaperExecutionMixin):
                     }
 
     def seed_positions(self, positions: Sequence[PositionSnapshot]) -> None:
+        self._ensure_open()
         with self._lock:
             self._paper_positions.clear()
             collat_map = self._get_short_collateral_map_locked()
@@ -838,7 +864,7 @@ class AliceBlueLiveRouteDriver(AliceBluePaperExecutionMixin):
                         )
                     with self._lock:
                         for sp in projected:
-                            self._specs[sp.instrument_id.canonical_symbol] = sp
+                            self._put_spec_locked(sp.instrument_id.canonical_symbol, sp)
                         self._specs_loaded_exchanges[exch] = time.monotonic()
                 else:
                     with contextlib.suppress(Exception):
@@ -849,12 +875,13 @@ class AliceBlueLiveRouteDriver(AliceBluePaperExecutionMixin):
                         if projected:
                             with self._lock:
                                 for sp in projected:
-                                    self._specs[sp.instrument_id.canonical_symbol] = sp
+                                    self._put_spec_locked(sp.instrument_id.canonical_symbol, sp)
                                 self._specs_loaded_exchanges[exch] = time.monotonic()
 
         with self._lock:
             existing = self._specs.get(canon)
             if existing is not None:
+                self._specs.move_to_end(canon)
                 return existing
             fallback = InstrumentSpec(
                 instrument_id=self._codec.to_instrument_id(canon),
@@ -865,7 +892,7 @@ class AliceBlueLiveRouteDriver(AliceBluePaperExecutionMixin):
                 max_qty=Decimal("50000000"),
                 contract_multiplier=Decimal("1"),
             )
-            self._specs[canon] = fallback
+            self._put_spec_locked(canon, fallback)
             return fallback
 
     def get_ticker(self, symbol: str) -> TickerSnapshot:
@@ -895,6 +922,15 @@ class AliceBlueLiveRouteDriver(AliceBluePaperExecutionMixin):
                 raise SnapshotUnavailableError(self.descriptor.route_key, "ticker_empty")
             if bid_px is not None and ask_px is not None and bid_px > ask_px:
                 raise SnapshotUnavailableError(self.descriptor.route_key, f"inverted_bbo:{canon}")
+            matched_row = extract_aliceblue_ticker_row(payload, target_token=str(tok))
+            raw_ts = (
+                matched_row.get("ft")
+                or matched_row.get("ltt")
+                or matched_row.get("lut")
+                or matched_row.get("exchangeTimeStamp")
+                or matched_row.get("exchangeTimestamp")
+            )
+            observed_utc = parse_aliceblue_timestamp_utc(raw_ts) if raw_ts else datetime.now(UTC)
             snap = TickerSnapshot(
                 route=self.descriptor.route_key,
                 symbol=canon,
@@ -903,7 +939,7 @@ class AliceBlueLiveRouteDriver(AliceBluePaperExecutionMixin):
                 ask_price=ask_px,
                 bid_size=decs["bid_size"],
                 ask_size=decs["ask_size"],
-                observed_at_utc=datetime.now(UTC),
+                observed_at_utc=observed_utc,
             )
             with self._lock:
                 self._cache_put_locked(self._tickers, canon, snap)

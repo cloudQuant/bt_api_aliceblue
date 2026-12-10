@@ -58,6 +58,7 @@ from bt_api_aliceblue.symbol_codec import AliceBlueSymbolCodec
 
 MAX_WS_FRAME_BYTES: int = 4 * 1024 * 1024  # 4 MiB hard ceiling on inbound WS payloads
 _MAX_DEPTH_SYMBOLS: int = 512
+_MAX_TOPIC_FINGERPRINTS: int = 4096
 _PRIVATE_TOPICS: frozenset[str] = frozenset({"orders", "order", "order_notify"})
 _TICK_CLEARABLE_BBO_KEYS: frozenset[str] = frozenset({"bp1", "sp1", "bq1", "sq1"})
 
@@ -142,6 +143,8 @@ class AliceBlueStreamAdapter(MarketStreamPort):
         self._private_topics: set[str] = set()
         self._depth_state: OrderedDict[str, dict[str, Any]] = OrderedDict()
         self._tick_state: OrderedDict[str, dict[str, Any]] = OrderedDict()
+        self._last_topic_fingerprint: OrderedDict[str, str] = OrderedDict()
+        self._topic_generation: OrderedDict[str, int] = OrderedDict()
         self._events: deque[StreamEventEnvelope] = deque(maxlen=self._capacity)
 
     @property
@@ -168,6 +171,8 @@ class AliceBlueStreamAdapter(MarketStreamPort):
                 self._events.clear()
                 self._depth_state.clear()
                 self._tick_state.clear()
+                self._last_topic_fingerprint.clear()
+                self._topic_generation.clear()
                 self._started = True
 
     def stop(self) -> None:
@@ -178,6 +183,21 @@ class AliceBlueStreamAdapter(MarketStreamPort):
         """Clear `recovery_required` flag once snapshot reconciliation completes."""
         with self._lock:
             self._recovery_required = False
+
+    def _next_topic_dedup_key_locked(self, *, topic_key: str, fingerprint: str) -> str | None:
+        """Suppress consecutive identical re-pushes while assigning unique generation on A->B->A."""
+        prev_fp = self._last_topic_fingerprint.get(topic_key)
+        if prev_fp == fingerprint:
+            return None
+        self._last_topic_fingerprint[topic_key] = fingerprint
+        self._last_topic_fingerprint.move_to_end(topic_key)
+        while len(self._last_topic_fingerprint) > _MAX_TOPIC_FINGERPRINTS:
+            ev_key, _ = self._last_topic_fingerprint.popitem(last=False)
+            self._topic_generation.pop(ev_key, None)
+        gen = self._topic_generation.get(topic_key, 0) + 1
+        self._topic_generation[topic_key] = gen
+        self._topic_generation.move_to_end(topic_key)
+        return f"{fingerprint}:g{gen}"
 
     def build_noren_connect_frame(self, *, client_id: str, user_session: str) -> dict[str, str]:
         """Build official `wss://ws1.aliceblueonline.com/NorenWS` `t='c'` handshake payload."""
@@ -298,6 +318,7 @@ class AliceBlueStreamAdapter(MarketStreamPort):
                         self._depth_keys.discard(ws_key)
                         self._pending_unsub_depth_keys.add(ws_key)
                         self._depth_state.pop(canon, None)
+                        self._last_topic_fingerprint.pop(f"depth:{canon}", None)
                         removed.append(f"depth:{canon}")
                     continue
 
@@ -317,6 +338,7 @@ class AliceBlueStreamAdapter(MarketStreamPort):
                     self._tick_keys.discard(ws_key)
                     self._pending_unsub_tick_keys.add(ws_key)
                     self._tick_state.pop(canon, None)
+                    self._last_topic_fingerprint.pop(f"tick:{canon}", None)
                     removed.append(f"tick:{canon}")
         return tuple(removed)
 
@@ -400,14 +422,22 @@ class AliceBlueStreamAdapter(MarketStreamPort):
                 fallback_order_id=oid,
             )
             trig_ext = order_snap.venue_extensions.get("sl_trigger_price", "")
-            return self._append_envelope(
-                payload=order_snap,
-                dedup_key=(
-                    f"order:{oid}:{order_snap.status.value}:{order_snap.filled_quantity}:"
-                    f"{order_snap.quantity}:{order_snap.price}:{trig_ext}"
-                ),
-                coalesceable=False,
+            fp = (
+                f"order:{oid}:{order_snap.status.value}:{order_snap.filled_quantity}:"
+                f"{order_snap.quantity}:{order_snap.price}:{trig_ext}"
             )
+            with self._lock:
+                dedup_key = self._next_topic_dedup_key_locked(
+                    topic_key=f"order:{oid}",
+                    fingerprint=fp,
+                )
+                if dedup_key is None:
+                    return None
+                return self._append_envelope(
+                    payload=order_snap,
+                    dedup_key=dedup_key,
+                    coalesceable=False,
+                )
 
         exch = str(frame.get("e") or "").strip().upper()
         tok_raw = frame.get("tk")
@@ -428,12 +458,8 @@ class AliceBlueStreamAdapter(MarketStreamPort):
             if bids and asks and bids[0][0] >= asks[0][0]:
                 with self._lock:
                     self._depth_state.pop(canon, None)
+                    self._last_topic_fingerprint.pop(f"depth:{canon}", None)
                 return self._emit_gap_notice(reason=f"crossed_orderbook:{canon}")
-            with self._lock:
-                self._depth_state[canon] = merged
-                self._depth_state.move_to_end(canon)
-                while len(self._depth_state) > _MAX_DEPTH_SYMBOLS:
-                    self._depth_state.popitem(last=False)
             book_snap = OrderBookSnapshot(
                 route=self._route,
                 symbol=canon,
@@ -441,11 +467,23 @@ class AliceBlueStreamAdapter(MarketStreamPort):
                 asks=asks,
                 observed_at_utc=parse_aliceblue_timestamp_utc(merged.get("ft")),
             )
-            return self._append_envelope(
-                payload=book_snap,
-                dedup_key=f"depth:{canon}:{merged.get('ft', '')}:{bids}:{asks}",
-                coalesceable=True,
-            )
+            fp = f"depth:{canon}:{merged.get('ft', '')}:{bids}:{asks}"
+            with self._lock:
+                self._depth_state[canon] = merged
+                self._depth_state.move_to_end(canon)
+                while len(self._depth_state) > _MAX_DEPTH_SYMBOLS:
+                    self._depth_state.popitem(last=False)
+                dedup_key = self._next_topic_dedup_key_locked(
+                    topic_key=f"depth:{canon}",
+                    fingerprint=fp,
+                )
+                if dedup_key is None:
+                    return None
+                return self._append_envelope(
+                    payload=book_snap,
+                    dedup_key=dedup_key,
+                    coalesceable=True,
+                )
 
         # 3. NorenWS Market Tick (`tk` ack / `tf` incremental tick feed)
         if msg_type in {"tk", "tf"}:
@@ -467,12 +505,8 @@ class AliceBlueStreamAdapter(MarketStreamPort):
             ):
                 with self._lock:
                     self._tick_state.pop(canon, None)
+                    self._last_topic_fingerprint.pop(f"tick:{canon}", None)
                 return self._emit_gap_notice(reason=f"inverted_tick_bbo:{canon}")
-            with self._lock:
-                self._tick_state[canon] = merged_tick
-                self._tick_state.move_to_end(canon)
-                while len(self._tick_state) > _MAX_DEPTH_SYMBOLS:
-                    self._tick_state.popitem(last=False)
             tk_snap = TickerSnapshot(
                 route=self._route,
                 symbol=canon,
@@ -485,14 +519,26 @@ class AliceBlueStreamAdapter(MarketStreamPort):
                     frame.get("ft") if frame.get("ft") is not None else merged_tick.get("ft")
                 ),
             )
-            return self._append_envelope(
-                payload=tk_snap,
-                dedup_key=(
-                    f"tick:{canon}:{merged_tick.get('ft', '')}:{decs['last_price']}:"
-                    f"{decs['bid_price']}:{decs['ask_price']}:{decs['bid_size']}:{decs['ask_size']}"
-                ),
-                coalesceable=True,
+            fp = (
+                f"tick:{canon}:{merged_tick.get('ft', '')}:{decs['last_price']}:"
+                f"{decs['bid_price']}:{decs['ask_price']}:{decs['bid_size']}:{decs['ask_size']}"
             )
+            with self._lock:
+                self._tick_state[canon] = merged_tick
+                self._tick_state.move_to_end(canon)
+                while len(self._tick_state) > _MAX_DEPTH_SYMBOLS:
+                    self._tick_state.popitem(last=False)
+                dedup_key = self._next_topic_dedup_key_locked(
+                    topic_key=f"tick:{canon}",
+                    fingerprint=fp,
+                )
+                if dedup_key is None:
+                    return None
+                return self._append_envelope(
+                    payload=tk_snap,
+                    dedup_key=dedup_key,
+                    coalesceable=True,
+                )
 
         return None
 
@@ -599,7 +645,7 @@ class AliceBlueAccountSessionAdapter(AccountSessionPort):
 
 
 class AliceBlueMarketSessionAdapter(MarketSessionProviderPort):
-    """Market session readiness port checking active feed connectivity and credentials."""
+    """Market session readiness port checking active feed connectivity and stream health."""
 
     def __init__(
         self,
@@ -612,8 +658,11 @@ class AliceBlueMarketSessionAdapter(MarketSessionProviderPort):
     def is_market_ready(self) -> bool:
         if self._feed.is_closed:
             return False
-        if self._stream is not None and self._stream.is_healthy:
-            return True
+        if self._stream is not None:
+            if getattr(self._stream, "recovery_required", False):
+                return False
+            if self._stream.is_healthy:
+                return True
         return self._feed.is_connected() and self._feed.has_credentials()
 
 
@@ -629,11 +678,17 @@ class AliceBlueExecutionIdentityAssuranceAdapter(ExecutionIdentityAssurancePort)
     ) -> None:
         self._feed = feed
         self._account_id = account_id
-        self._expected_client_id = (
+        self._explicit_expected_client_id = (
             expected_client_id.strip()
             if (expected_client_id and expected_client_id.strip())
-            else (feed.user_id or None)
+            else None
         )
+
+    def _effective_expected_client_id(self) -> str | None:
+        if self._explicit_expected_client_id is not None:
+            return self._explicit_expected_client_id
+        feed_uid = str(self._feed.user_id or "").strip()
+        return feed_uid if feed_uid else None
 
     def verify_account_identity(self, expected_account_id: str, expected_environment: str) -> bool:
         if self._feed.is_closed or expected_account_id != self._account_id:
@@ -660,10 +715,8 @@ class AliceBlueExecutionIdentityAssuranceAdapter(ExecutionIdentityAssurancePort)
             acct_status = str(prof.get("accountStatus") or "Activated").strip().lower()
             if not remote_cid or acct_status not in {"activated", "active"}:
                 return False
-            return (
-                self._expected_client_id is None
-                or remote_cid.upper() == self._expected_client_id.upper()
-            )
+            expected_cid = self._effective_expected_client_id()
+            return expected_cid is None or remote_cid.upper() == expected_cid.upper()
         except Exception:
             return False
 

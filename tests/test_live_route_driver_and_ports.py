@@ -1720,3 +1720,171 @@ def test_ocr03_02_paper_fok_preconsume_ioc_auto_cancel_partial_fill_lots_amend_a
                 ),
             )
         assert len(driver._paper_orders) <= 16
+
+
+def test_ocr03_06_driver_close_guards_ticker_ts_dynamic_identity_market_ready_and_ws_dedup() -> (
+    None
+):
+    from bt_api_base.contracts.envelopes import StreamGapNotice
+
+    manifest = build_manifest()
+    desc = manifest.routes["ALICEBLUE___STK"]
+
+    # 1. Closed driver rejects subscribe_symbols_batch, ingest_*, and seed_* + bounded _specs cache
+    driver = AliceBlueLiveRouteDriver(
+        manifest=manifest,
+        descriptor=desc,
+        route_config=_StubRouteConfig(environment="paper"),
+    )
+    driver._max_cached_specs = 32
+    for tok_idx in range(90000, 90040):
+        _ = driver.get_instrument_spec(f"NSE:{tok_idx}")
+    assert len(driver._specs) <= 32
+    assert "NSE:22" in driver._specs  # built-in baseline specs remain protected
+
+    now = datetime.now(UTC)
+    driver.close()
+    with pytest.raises(ContractError, match="already closed"):
+        driver.subscribe_symbols_batch(["NSE:22"])
+    with pytest.raises(ContractError, match="already closed"):
+        driver.ingest_noren_ws_frame({"t": "tk", "e": "NSE", "tk": "22", "lp": "1350"})
+    with pytest.raises(ContractError, match="already closed"):
+        driver.ingest_order_ws_frame(
+            {"t": "om", "norenordno": "101", "exch": "NSE", "token": "22", "status": "OPEN"}
+        )
+    with pytest.raises(ContractError, match="already closed"):
+        driver.seed_ticker(
+            TickerSnapshot(
+                route="ALICEBLUE___STK",
+                symbol="NSE:22",
+                last_price=Decimal("1350"),
+                observed_at_utc=now,
+            )
+        )
+    with pytest.raises(ContractError, match="already closed"):
+        driver.seed_orderbook(
+            OrderBookSnapshot(
+                route="ALICEBLUE___STK",
+                symbol="NSE:22",
+                bids=(),
+                asks=(),
+                observed_at_utc=now,
+            )
+        )
+    with pytest.raises(ContractError, match="already closed"):
+        driver.seed_bars("NSE:22", "1m", ())
+    with pytest.raises(ContractError, match="already closed"):
+        driver.seed_balances(())
+    with pytest.raises(ContractError, match="already closed"):
+        driver.seed_positions(())
+
+    # 2. Remote get_ticker uses payload `ft` timestamp + dynamic SSO login updates identity check
+    ts_epoch = 1755601234
+    feed = AliceBlueRequestDataStock(
+        environment="sandbox",
+        custom_rest_url=SANDBOX_TEST_BASE_URL,
+        transport=build_aliceblue_mock_transport(
+            overrides={
+                "/open-api/od/ChartAPIService/chart/get/multi/ohlc": {
+                    "status": "Ok",
+                    "result": [
+                        {
+                            "exchange": "NSE",
+                            "token": "22",
+                            "ltp": "1355.25",
+                            "bp1": "1355.20",
+                            "sp1": "1355.30",
+                            "bq1": "10",
+                            "sq1": "15",
+                            "ft": str(ts_epoch),
+                        }
+                    ],
+                },
+                "/open-api/od/v1/profile": {
+                    "status": "Ok",
+                    "result": [{"clientId": "WRONG_CLIENT_777", "accountStatus": "Activated"}],
+                },
+            }
+        ),
+    )
+    try:
+        # Identity adapter created BEFORE create_session() populates feed.user_id!
+        id_port = create_aliceblue_identity_assurance_port(feed, account_id="ab-sso-1")
+        assert id_port.verify_account_identity("ab-sso-1", "sandbox") is False
+
+        # Now authenticate via create_session -> sets feed.user_id = DEMO_USER_ID ("912444")
+        feed.create_session(
+            user_id=DEMO_USER_ID,
+            auth_code="auth_code_demo_123",
+            api_secret="api_secret_demo_456",
+        )
+        assert feed.user_id == DEMO_USER_ID
+        # Because remote profile returns clientId="WRONG_CLIENT_777" != "912444", MUST return False!
+        assert id_port.verify_account_identity("ab-sso-1", "sandbox") is False
+
+        with AliceBlueLiveRouteDriver(
+            manifest=manifest,
+            descriptor=desc,
+            route_config=_StubRouteConfig(environment="sandbox"),
+            feed=feed,
+        ) as remote_drv:
+            tk = remote_drv.get_ticker("NSE:22")
+            assert tk.last_price == Decimal("1355.25")
+            assert tk.observed_at_utc == datetime.fromtimestamp(ts_epoch, tz=UTC)
+    finally:
+        feed.disconnect()
+
+    # 3. MarketSessionAdapter returns False while bound stream has recovery_required=True, and
+    #    StreamAdapter suppresses consecutive duplicates while preserving A -> B -> A unique keys
+    ok_feed = AliceBlueRequestDataStock(
+        environment="sandbox",
+        custom_rest_url=SANDBOX_TEST_BASE_URL,
+        user_id=DEMO_USER_ID,
+        user_session=DEMO_USER_SESSION,
+        transport=build_aliceblue_mock_transport(),
+    )
+    try:
+        stream = create_aliceblue_stream_port("ALICEBLUE___STK", account_id=DEMO_USER_ID)
+        stream.start()
+        mkt_port = create_aliceblue_market_session_port(ok_feed, stream=stream)
+        assert mkt_port.is_market_ready() is True
+
+        # Cold depth delta triggers StreamGapNotice -> recovery_required=True -> market NOT ready!
+        gap_env = stream.ingest_ws_message(
+            {"t": "df", "e": "NSE", "tk": "22", "ft": "1755600000", "bp1": "1350.00", "bq1": "10"}
+        )
+        assert gap_env is not None and isinstance(gap_env.payload, StreamGapNotice)
+        assert stream.recovery_required is True
+        assert mkt_port.is_market_ready() is False
+
+        stream.mark_reconciled()
+        assert mkt_port.is_market_ready() is True
+
+        # Consecutive duplicate frame A -> A suppressed; bounce A -> B -> A emits 3 distinct keys!
+        frame_a = {
+            "t": "tk",
+            "e": "NSE",
+            "tk": "22",
+            "lp": "1350.00",
+            "bp1": "1349.95",
+            "sp1": "1350.05",
+            "bq1": "10",
+            "sq1": "10",
+            "ft": "1755600010",
+        }
+        frame_b = {
+            **frame_a,
+            "t": "tf",
+            "lp": "1350.25",
+        }
+        ev_a1 = stream.ingest_ws_message(frame_a)
+        assert ev_a1 is not None
+        assert stream.ingest_ws_message(frame_a) is None  # identical re-push suppressed!
+
+        ev_b = stream.ingest_ws_message(frame_b)
+        assert ev_b is not None
+        ev_a2 = stream.ingest_ws_message(frame_a)
+        assert ev_a2 is not None
+        assert len({ev_a1.dedup_key, ev_b.dedup_key, ev_a2.dedup_key}) == 3
+    finally:
+        ok_feed.disconnect()
