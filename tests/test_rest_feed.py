@@ -586,3 +586,106 @@ def test_ocr04_async_budget_lock_contract_master_host_auth_lock_and_csv_429_302_
             csv_guard_feed.request_contract_master_csv("NFO")
     finally:
         csv_guard_feed.disconnect()
+
+
+def test_ocr05_frozen_normalized_containers_multi_ohlc_and_full_async_parity() -> None:
+    from tests.conftest import load_golden
+
+    # 1. Every container produced by RequestData.get_data() across all 8 _normalize_* callbacks
+    #    MUST be frozen (`_frozen is True`), and multi-symbol get_multi_ohlc returns N tickers!
+    multi_payload = {
+        "status": "Ok",
+        "result": [
+            {"exchange": "NSE", "token": "22", "ltp": "1350.90", "open": "1340.00"},
+            {"exchange": "NFO", "token": "54957", "ltp": "84.55", "open": "80.00"},
+        ],
+    }
+    multi_exch_cm = {
+        "NSE": load_golden("contract_master_nse.json")["NSE"],
+        "NFO": [{"exch": "NFO", "token": "54957", "tick_size": "0.05", "lot_size": "50"}],
+    }
+    overrides = {
+        "/open-api/od/ChartAPIService/chart/get/multi/ohlc": multi_payload,
+        "/restpy/contract_master": multi_exch_cm,
+    }
+    sync_transport = build_aliceblue_mock_transport(overrides=overrides)
+
+    async def _async_mock(request: httpx.Request) -> httpx.Response:
+        return sync_transport.handle_request(request)
+
+    feed = AliceBlueRequestDataStock(
+        environment="sandbox",
+        custom_rest_url=SANDBOX_TEST_BASE_URL,
+        custom_contract_master_url=SANDBOX_TEST_BASE_URL,
+        api_key=DEMO_APP_CODE,
+        api_secret=DEMO_API_SECRET,
+        user_id=DEMO_USER_ID,
+        user_session=DEMO_USER_SESSION,
+        transport=sync_transport,
+        async_transport=httpx.MockTransport(_async_mock),
+    )
+
+    try:
+        # Multi-symbol get_multi_ohlc emits 2 frozen AliceBlueTickerData instances
+        multi_tks = feed.get_multi_ohlc(["NSE:22", "NFO:54957"]).get_data()
+        assert len(multi_tks) == 2
+        assert multi_tks[0].get_symbol_name() == "NSE:22"
+        assert multi_tks[1].get_symbol_name() == "NFO:54957"
+        assert all(getattr(t, "_frozen", False) is True for t in multi_tks)
+        with pytest.raises(AttributeError):
+            multi_tks[0].last_price = 9999.0
+
+        # Single-symbol get_tick for unmatched token returns empty [], NEVER wrong symbol rows[0]!
+        unmatched = feed.get_tick("NSE:99999")
+        assert unmatched.get_data() == []
+        assert unmatched.get_status() is False
+
+        # Multi-exchange Contract Master collects rows across BOTH NSE and NFO keys and freezes them
+        all_syms = feed.get_exchange_info("NSE").get_data()
+        assert len(all_syms) == 3
+        assert all(getattr(s, "_frozen", False) is True for s in all_syms)
+
+        for items in (
+            feed.get_kline("NSE:22", "1m").get_data(),
+            feed.get_open_orders().get_data(),
+            feed.get_deals().get_data(),
+            feed.get_positions().get_data(),
+            feed.get_account().get_data(),
+            feed.get_balance().get_data(),
+        ):
+            assert len(items) >= 1
+            assert all(getattr(obj, "_frozen", False) is True for obj in items)
+
+        # 2. Full async method parity on AliceBlueRequestDataStock (zero NotImplementedError!)
+        async def _verify_async_parity() -> None:
+            a_tks = (await feed.async_get_multi_ohlc(["NSE:22", "NFO:54957"])).get_data()
+            assert len(a_tks) == 2
+            a_bars = (await feed.async_get_historical_chart("NSE:22", "1m")).get_data()
+            assert len(a_bars) == 3
+            a_syms = (await feed.async_get_exchange_info("NSE")).get_data()
+            assert len(a_syms) == 3
+            a_mk = await feed.async_make_order("NSE:22", 10, "1350.00", "buy-limit")
+            assert a_mk.get_input_data()["status"] == "Ok"
+            a_mod = await feed.async_modify_order(
+                broker_order_id="26081900044170",
+                quantity=15,
+                order_type="LIMIT",
+                price="1352.00",
+                symbol="NSE:22",
+            )
+            assert a_mod.get_input_data()["status"] == "Ok"
+            assert len((await feed.async_get_open_orders()).get_data()) == 2
+            assert len((await feed.async_query_order("NSE:22", "26081900044170")).get_data()) == 1
+            assert len((await feed.async_get_deals()).get_data()) == 1
+            assert len((await feed.async_get_holdings("CNC")).get_data()) == 1
+            assert len((await feed.async_get_position()).get_data()) == 1
+            assert len((await feed.async_get_account()).get_data()) == 1
+            assert len((await feed.async_get_balance()).get_data()) == 1
+            with pytest.raises(CapabilityNotSupportedError):
+                await feed.async_cancel_all("NSE:22")
+            await feed.aclose()
+
+        asyncio.run(_verify_async_parity())
+    finally:
+        if not feed.is_closed:
+            feed.disconnect()

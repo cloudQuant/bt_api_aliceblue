@@ -52,6 +52,7 @@ from bt_api_aliceblue.containers import (
     AliceBlueSymbolData,
     AliceBlueTickerData,
     AliceBlueTradeData,
+    clean_token_id,
     extract_result_rows,
 )
 from bt_api_aliceblue.errors import is_aliceblue_empty_result, is_aliceblue_payload_success
@@ -198,25 +199,75 @@ class AliceBlueRequestDataStock(AliceBlueRequestData):
     # Normalization Callbacks Producing Frozen-Safe Containers
     # ------------------------------------------------------------------
     @staticmethod
+    def _extract_row_token(row: Mapping[str, Any]) -> str | None:
+        raw_tok = (
+            row.get("tk")
+            if row.get("tk") is not None
+            else (row.get("token") if row.get("token") is not None else row.get("instrumentId"))
+        )
+        return clean_token_id(raw_tok)
+
+    @classmethod
     def _normalize_ticker(
-        input_data: Any, extra_data: dict[str, Any]
+        cls, input_data: Any, extra_data: dict[str, Any]
     ) -> tuple[list[AliceBlueTickerData], bool]:
         if not is_aliceblue_payload_success(input_data):
             return [], False
         sym = str(extra_data.get("symbol_name") or "")
         asset = str(extra_data.get("asset_type") or "STK")
         tok = str(extra_data.get("target_token") or "") or None
+        is_multi = bool(extra_data.get("multi_symbols", False))
+        sym_map_raw = extra_data.get("symbol_map")
+        sym_map = sym_map_raw if isinstance(sym_map_raw, Mapping) else {}
         rows = extract_result_rows(input_data)
         if not rows:
             return [], False
+
+        if is_multi:
+            multi_out: list[AliceBlueTickerData] = []
+            for row in rows:
+                row_exch = str(row.get("e") or row.get("exchange") or "").strip().upper()
+                row_tok = cls._extract_row_token(row)
+                mapped_sym = (
+                    sym_map.get(f"{row_exch}:{row_tok}")
+                    or (sym_map.get(row_tok) if row_tok is not None else None)
+                    or (f"{row_exch}:{row_tok}" if (row_exch and row_tok is not None) else sym)
+                )
+                item_tk = AliceBlueTickerData(
+                    row,
+                    str(mapped_sym),
+                    asset,
+                    has_been_json_encoded=True,
+                    target_token=row_tok,
+                )
+                item_tk.init_data()
+                item_tk.freeze()
+                multi_out.append(item_tk)
+            return multi_out, bool(multi_out)
+
+        matched_row: Mapping[str, Any] | None = None
+        if tok is not None:
+            want_tok = clean_token_id(tok) or tok.strip()
+            for row in rows:
+                if cls._extract_row_token(row) == want_tok:
+                    matched_row = row
+                    break
+            if matched_row is None and len(rows) == 1 and cls._extract_row_token(rows[0]) is None:
+                matched_row = rows[0]
+            if matched_row is None:
+                return [], False
+        else:
+            matched_row = rows[0]
+
         tk = AliceBlueTickerData(
-            input_data,
+            matched_row,
             sym,
             asset,
             has_been_json_encoded=True,
             target_token=tok,
         )
         tk.init_data()
+        tk.freeze()
         return [tk], True
 
     @staticmethod
@@ -233,6 +284,7 @@ class AliceBlueRequestDataStock(AliceBlueRequestData):
         for row in rows:
             bar = AliceBlueBarData(row, sym, asset, has_been_json_encoded=True, timeframe=tf)
             bar.init_data()
+            bar.freeze()
             out.append(bar)
         return out, True
 
@@ -251,6 +303,7 @@ class AliceBlueRequestDataStock(AliceBlueRequestData):
         for row in rows:
             od = AliceBlueOrderData(row, sym, asset, has_been_json_encoded=True)
             od.init_data()
+            od.freeze()
             out.append(od)
         return out, True
 
@@ -269,6 +322,7 @@ class AliceBlueRequestDataStock(AliceBlueRequestData):
         for row in rows:
             td = AliceBlueTradeData(row, sym, asset, has_been_json_encoded=True)
             td.init_data()
+            td.freeze()
             out.append(td)
         return out, True
 
@@ -287,6 +341,7 @@ class AliceBlueRequestDataStock(AliceBlueRequestData):
         for row in rows:
             pd = AliceBluePositionData(row, sym, asset, has_been_json_encoded=True)
             pd.init_data()
+            pd.freeze()
             out.append(pd)
         return out, True
 
@@ -306,6 +361,7 @@ class AliceBlueRequestDataStock(AliceBlueRequestData):
             account_id=acct_id or None,
         )
         ad.init_data()
+        ad.freeze()
         return [ad], True
 
     @staticmethod
@@ -324,6 +380,7 @@ class AliceBlueRequestDataStock(AliceBlueRequestData):
             account_id=acct_id or None,
         )
         bd.init_data()
+        bd.freeze()
         return [bd], True
 
     @staticmethod
@@ -333,16 +390,23 @@ class AliceBlueRequestDataStock(AliceBlueRequestData):
         asset = str(extra_data.get("asset_type") or "STK")
         rows = extract_result_rows(input_data)
         if isinstance(input_data, Mapping):
+            collected: list[Mapping[str, Any]] = []
             for exch_key, exch_rows in input_data.items():
-                if isinstance(exch_rows, list) and str(exch_key).isupper():
-                    rows = [r for r in exch_rows if isinstance(r, Mapping)]
-                    break
+                if (
+                    isinstance(exch_rows, Sequence)
+                    and not isinstance(exch_rows, str | bytes | bytearray)
+                    and str(exch_key).isupper()
+                ):
+                    collected.extend(r for r in exch_rows if isinstance(r, Mapping))
+            if collected:
+                rows = collected
         if not rows:
             return [], False
         out: list[AliceBlueSymbolData] = []
         for row in rows:
             sd = AliceBlueSymbolData(row, has_been_json_encoded=True, asset_type=asset)
             sd.init_data()
+            sd.freeze()
             out.append(sd)
         return out, True
 
@@ -351,10 +415,11 @@ class AliceBlueRequestDataStock(AliceBlueRequestData):
     # ------------------------------------------------------------------
     def _build_multi_ohlc_payload(
         self, symbols: Sequence[str]
-    ) -> tuple[str, str, list[dict[str, str]]]:
+    ) -> tuple[str, str, list[dict[str, str]], dict[str, str]]:
         if not symbols:
             raise ContractError("[ALICEBLUE] symbols list must not be empty for get_multi_ohlc")
         items: list[dict[str, str]] = []
+        sym_map: dict[str, str] = {}
         first_canon = ""
         first_tok = ""
         for sym in symbols:
@@ -365,20 +430,49 @@ class AliceBlueRequestDataStock(AliceBlueRequestData):
                     f"supports only {sorted(_SUPPORTED_CHART_EXCHANGES)}, got {exch!r}"
                 )
             wire_exch = "NSE" if exch == "INDICES" else exch
+            canon = f"{exch}:{tok}"
+            tok_str = str(tok)
             if not first_canon:
-                first_canon = f"{exch}:{tok}"
-                first_tok = str(tok)
-            items.append({"exchange": wire_exch, "token": str(tok)})
-        return first_canon, first_tok, items
+                first_canon = canon
+                first_tok = tok_str
+            sym_map[f"{wire_exch}:{tok_str}"] = canon
+            sym_map.setdefault(tok_str, canon)
+            items.append({"exchange": wire_exch, "token": tok_str})
+        return first_canon, first_tok, items, sym_map
+
+    @staticmethod
+    def _build_multi_ohlc_extra(
+        first_canon: str,
+        first_tok: str,
+        count: int,
+        sym_map: dict[str, str],
+    ) -> dict[str, Any]:
+        extra: dict[str, Any] = {"symbol_name": first_canon, "symbol_map": sym_map}
+        if count == 1:
+            extra["target_token"] = first_tok
+        else:
+            extra["multi_symbols"] = True
+        return extra
 
     def get_multi_ohlc(self, symbols: Sequence[str] | str) -> RequestData:
         """Call official `POST /open-api/od/ChartAPIService/chart/get/multi/ohlc`."""
         sym_list = [symbols] if isinstance(symbols, str) else list(symbols)
-        first_canon, first_tok, body = self._build_multi_ohlc_payload(sym_list)
+        first_canon, first_tok, body, sym_map = self._build_multi_ohlc_payload(sym_list)
         return self.request(
             "get_multi_ohlc",
             body=body,
-            extra_data={"symbol_name": first_canon, "target_token": first_tok},
+            extra_data=self._build_multi_ohlc_extra(first_canon, first_tok, len(body), sym_map),
+            operation_kind="read",
+            normalize_func=self._normalize_ticker,
+        )
+
+    async def async_get_multi_ohlc(self, symbols: Sequence[str] | str) -> RequestData:
+        sym_list = [symbols] if isinstance(symbols, str) else list(symbols)
+        first_canon, first_tok, body, sym_map = self._build_multi_ohlc_payload(sym_list)
+        return await self.async_request(
+            "get_multi_ohlc",
+            body=body,
+            extra_data=self._build_multi_ohlc_extra(first_canon, first_tok, len(body), sym_map),
             operation_kind="read",
             normalize_func=self._normalize_ticker,
         )
@@ -391,14 +485,7 @@ class AliceBlueRequestDataStock(AliceBlueRequestData):
         self, symbol: Any, extra_data: Any = None, **kwargs: Any
     ) -> RequestData:
         del extra_data, kwargs
-        first_canon, first_tok, body = self._build_multi_ohlc_payload([str(symbol)])
-        return await self.async_request(
-            "get_multi_ohlc",
-            body=body,
-            extra_data={"symbol_name": first_canon, "target_token": first_tok},
-            operation_kind="read",
-            normalize_func=self._normalize_ticker,
-        )
+        return await self.async_get_multi_ohlc([str(symbol)])
 
     def _build_historical_chart_body(
         self,
@@ -473,6 +560,30 @@ class AliceBlueRequestDataStock(AliceBlueRequestData):
             normalize_func=self._normalize_bars,
         )
 
+    async def async_get_historical_chart(
+        self,
+        symbol: str,
+        resolution: str = "D",
+        *,
+        from_ms: int | str | None = None,
+        to_ms: int | str | None = None,
+        count: int = 100,
+    ) -> RequestData:
+        canon, norm_tf, body = self._build_historical_chart_body(
+            symbol=symbol,
+            timeframe=resolution,
+            count=count,
+            from_ms=from_ms,
+            to_ms=to_ms,
+        )
+        return await self.async_request(
+            "get_historical_chart",
+            body=body,
+            extra_data={"symbol_name": canon, "timeframe": norm_tf},
+            operation_kind="read",
+            normalize_func=self._normalize_bars,
+        )
+
     def get_kline(
         self,
         symbol: Any,
@@ -503,25 +614,30 @@ class AliceBlueRequestDataStock(AliceBlueRequestData):
         del extra_data
         f_ms = kwargs.get("from_ms") if "from_ms" in kwargs else kwargs.get("start_time")
         t_ms = kwargs.get("to_ms") if "to_ms" in kwargs else kwargs.get("end_time")
-        canon, norm_tf, body = self._build_historical_chart_body(
-            symbol=str(symbol),
-            timeframe=str(period),
-            count=count,
+        return await self.async_get_historical_chart(
+            str(symbol),
+            str(period),
             from_ms=f_ms,
             to_ms=t_ms,
-        )
-        return await self.async_request(
-            "get_historical_chart",
-            body=body,
-            extra_data={"symbol_name": canon, "timeframe": norm_tf},
-            operation_kind="read",
-            normalize_func=self._normalize_bars,
+            count=count,
         )
 
     def get_contract_master_json(self, exchange: str = "NSE") -> RequestData:
         """Call Contract Master JSON endpoint (`GET /restpy/contract_master?exch=<EXCH>`)."""
         exch = normalize_aliceblue_exchange(exchange)
         return self.request(
+            "get_contract_master_json",
+            params={"exch": exch},
+            extra_data={"symbol_name": exch},
+            operation_kind="read",
+            include_authorization=False,
+            use_contract_master_host=True,
+            normalize_func=self._normalize_symbols,
+        )
+
+    async def async_get_contract_master_json(self, exchange: str = "NSE") -> RequestData:
+        exch = normalize_aliceblue_exchange(exchange)
+        return await self.async_request(
             "get_contract_master_json",
             params={"exch": exch},
             extra_data={"symbol_name": exch},
@@ -538,6 +654,12 @@ class AliceBlueRequestDataStock(AliceBlueRequestData):
 
     def get_exchange_info(self, exchange: str = "NSE") -> RequestData:
         return self.get_contract_master_json(exchange)
+
+    async def async_get_exchange_info(
+        self, exchange: str = "NSE", extra_data: Any = None, **kwargs: Any
+    ) -> RequestData:
+        del extra_data, kwargs
+        return await self.async_get_contract_master_json(exchange)
 
     # ------------------------------------------------------------------
     # Trading & Order Management Endpoints (`/open-api/od/v1/orders/*`)
@@ -732,19 +854,67 @@ class AliceBlueRequestDataStock(AliceBlueRequestData):
             normalize_func=self._normalize_orders,
         )
 
-    def make_order(
+    async def async_place_order(
         self,
+        *,
         symbol: str,
+        side: str,
+        quantity: int,
+        order_type: str = "LIMIT",
+        price: Decimal | str | int | float = 0,
+        sl_trigger_price: Decimal | str | int | float = 0,
+        sl_leg_price: Decimal | str | int | float = 0,
+        target_leg_price: Decimal | str | int | float = 0,
+        trailing_sl_amount: str | Decimal | int | float = "",
+        product: str = "LONGTERM",
+        order_complexity: str = "REGULAR",
+        validity: str = "DAY",
+        disclosed_quantity: int = 0,
+        market_protection_percent: str = "",
+        device_id: str | None = None,
+        algo_id: str = "",
+        order_tag: str = "",
+        client_order_id: str | None = None,
+    ) -> RequestData:
+        eff_tag = order_tag or derive_aliceblue_order_tag(client_order_id)
+        canon, item = self._build_place_order_item(
+            symbol=symbol,
+            side=side,
+            quantity=quantity,
+            order_type=order_type,
+            price=price,
+            sl_trigger_price=sl_trigger_price,
+            sl_leg_price=sl_leg_price,
+            target_leg_price=target_leg_price,
+            trailing_sl_amount=trailing_sl_amount,
+            product=product,
+            order_complexity=order_complexity,
+            validity=validity,
+            disclosed_quantity=disclosed_quantity,
+            market_protection_percent=market_protection_percent,
+            device_id=device_id,
+            algo_id=algo_id,
+            order_tag=eff_tag,
+        )
+        return await self.async_request(
+            "place_order",
+            body=[item],
+            extra_data={"symbol_name": canon},
+            operation_kind="write",
+            client_order_id=client_order_id or eff_tag or None,
+            normalize_func=self._normalize_orders,
+        )
+
+    @staticmethod
+    def _parse_make_order_kwargs(
+        symbol: Any,
         volume: Any,
         price: Any,
-        order_type: str = "buy-limit",
-        offset: str = "open",
-        post_only: bool = False,
-        client_order_id: str | None = None,
-        extra_data: Any = None,
-        **kwargs: Any,
-    ) -> RequestData:
-        del offset, extra_data
+        order_type: Any,
+        post_only: bool,
+        client_order_id: Any,
+        kwargs: dict[str, Any],
+    ) -> dict[str, Any]:
         if post_only:
             raise ContractError("[ALICEBLUE] Aliceblue Open API does not support post_only orders")
         if order_type is None or isinstance(order_type, bool):
@@ -785,29 +955,69 @@ class AliceBlueRequestDataStock(AliceBlueRequestData):
         disc_qty = _require_non_negative_int(
             kwargs.get("disclosed_quantity", 0), field_name="disclosedQuantity", code="EC981"
         )
-
-        return self.place_order(
-            symbol=symbol,
-            side=side_part.upper(),
-            quantity=qty_int,
-            order_type=ab_type,
-            price=price if price is not None else 0,
-            sl_trigger_price=kwargs.get("sl_trigger_price", kwargs.get("trigger_price", 0)),
-            sl_leg_price=kwargs.get("sl_leg_price", 0),
-            target_leg_price=kwargs.get("target_leg_price", 0),
-            trailing_sl_amount=kwargs.get("trailing_sl_amount", ""),
-            product=str(kwargs.get("product", "LONGTERM")),
-            order_complexity=str(kwargs.get("order_complexity", "REGULAR")),
-            validity=str(kwargs.get("validity", "DAY")),
-            disclosed_quantity=disc_qty,
-            market_protection_percent=str(kwargs.get("market_protection_percent", "")),
-            device_id=kwargs.get("device_id"),
-            algo_id=str(kwargs.get("algo_id", "")),
-            order_tag=str(kwargs.get("order_tag", "")),
-            client_order_id=client_order_id,
+        coid_str = (
+            None
+            if client_order_id is None
+            else validate_no_control_chars(str(client_order_id), field_name="client_order_id")
         )
+        return {
+            "symbol": str(symbol),
+            "side": side_part.upper(),
+            "quantity": qty_int,
+            "order_type": ab_type,
+            "price": price if price is not None else 0,
+            "sl_trigger_price": kwargs.get("sl_trigger_price", kwargs.get("trigger_price", 0)),
+            "sl_leg_price": kwargs.get("sl_leg_price", 0),
+            "target_leg_price": kwargs.get("target_leg_price", 0),
+            "trailing_sl_amount": kwargs.get("trailing_sl_amount", ""),
+            "product": str(kwargs.get("product", "LONGTERM")),
+            "order_complexity": str(kwargs.get("order_complexity", "REGULAR")),
+            "validity": str(kwargs.get("validity", "DAY")),
+            "disclosed_quantity": disc_qty,
+            "market_protection_percent": str(kwargs.get("market_protection_percent", "")),
+            "device_id": kwargs.get("device_id"),
+            "algo_id": str(kwargs.get("algo_id", "")),
+            "order_tag": str(kwargs.get("order_tag", "")),
+            "client_order_id": coid_str,
+        }
 
-    def modify_order(
+    def make_order(
+        self,
+        symbol: str,
+        volume: Any,
+        price: Any,
+        order_type: str = "buy-limit",
+        offset: str = "open",
+        post_only: bool = False,
+        client_order_id: str | None = None,
+        extra_data: Any = None,
+        **kwargs: Any,
+    ) -> RequestData:
+        del offset, extra_data
+        parsed = self._parse_make_order_kwargs(
+            symbol, volume, price, order_type, post_only, client_order_id, dict(kwargs)
+        )
+        return self.place_order(**parsed)
+
+    async def async_make_order(
+        self,
+        symbol: Any,
+        volume: Any,
+        price: Any,
+        order_type: Any = "buy-limit",
+        offset: str = "open",
+        post_only: bool = False,
+        client_order_id: Any = None,
+        extra_data: Any = None,
+        **kwargs: Any,
+    ) -> RequestData:
+        del offset, extra_data
+        parsed = self._parse_make_order_kwargs(
+            symbol, volume, price, order_type, post_only, client_order_id, dict(kwargs)
+        )
+        return await self.async_place_order(**parsed)
+
+    def _build_modify_order_body(
         self,
         *,
         broker_order_id: str,
@@ -822,9 +1032,7 @@ class AliceBlueRequestDataStock(AliceBlueRequestData):
         disclosed_quantity: int = 0,
         market_protection_percent: str = "",
         device_id: str | None = None,
-        symbol: str = "",
-    ) -> RequestData:
-        """Call official `POST /open-api/od/v1/orders/modify` (atomic order amendment)."""
+    ) -> tuple[str, dict[str, Any]]:
         boid = validate_no_control_chars(
             str(broker_order_id or "").strip(), field_name="brokerOrderId"
         )
@@ -905,7 +1113,81 @@ class AliceBlueRequestDataStock(AliceBlueRequestData):
             ),
             "deviceId": dev_id,
         }
+        return boid, body
+
+    def modify_order(
+        self,
+        *,
+        broker_order_id: str,
+        quantity: int,
+        order_type: str = "LIMIT",
+        price: Decimal | str | int | float = 0,
+        validity: str = "DAY",
+        sl_trigger_price: Decimal | str | int | float = 0,
+        sl_leg_price: Decimal | str | int | float = 0,
+        target_leg_price: Decimal | str | int | float = 0,
+        trailing_sl_amount: str | Decimal | int | float = 0,
+        disclosed_quantity: int = 0,
+        market_protection_percent: str = "",
+        device_id: str | None = None,
+        symbol: str = "",
+    ) -> RequestData:
+        """Call official `POST /open-api/od/v1/orders/modify` (atomic order amendment)."""
+        boid, body = self._build_modify_order_body(
+            broker_order_id=broker_order_id,
+            quantity=quantity,
+            order_type=order_type,
+            price=price,
+            validity=validity,
+            sl_trigger_price=sl_trigger_price,
+            sl_leg_price=sl_leg_price,
+            target_leg_price=target_leg_price,
+            trailing_sl_amount=trailing_sl_amount,
+            disclosed_quantity=disclosed_quantity,
+            market_protection_percent=market_protection_percent,
+            device_id=device_id,
+        )
         return self.request(
+            "modify_order",
+            body=body,
+            extra_data={"symbol_name": symbol},
+            operation_kind="write",
+            client_order_id=boid,
+            normalize_func=self._normalize_orders,
+        )
+
+    async def async_modify_order(
+        self,
+        *,
+        broker_order_id: str,
+        quantity: int,
+        order_type: str = "LIMIT",
+        price: Decimal | str | int | float = 0,
+        validity: str = "DAY",
+        sl_trigger_price: Decimal | str | int | float = 0,
+        sl_leg_price: Decimal | str | int | float = 0,
+        target_leg_price: Decimal | str | int | float = 0,
+        trailing_sl_amount: str | Decimal | int | float = 0,
+        disclosed_quantity: int = 0,
+        market_protection_percent: str = "",
+        device_id: str | None = None,
+        symbol: str = "",
+    ) -> RequestData:
+        boid, body = self._build_modify_order_body(
+            broker_order_id=broker_order_id,
+            quantity=quantity,
+            order_type=order_type,
+            price=price,
+            validity=validity,
+            sl_trigger_price=sl_trigger_price,
+            sl_leg_price=sl_leg_price,
+            target_leg_price=target_leg_price,
+            trailing_sl_amount=trailing_sl_amount,
+            disclosed_quantity=disclosed_quantity,
+            market_protection_percent=market_protection_percent,
+            device_id=device_id,
+        )
+        return await self.async_request(
             "modify_order",
             body=body,
             extra_data={"symbol_name": symbol},
@@ -959,9 +1241,21 @@ class AliceBlueRequestDataStock(AliceBlueRequestData):
             normalize_func=self._normalize_orders,
         )
 
+    async def async_cancel_all(
+        self, symbol: Any = None, extra_data: Any = None, **kwargs: Any
+    ) -> Any:
+        return self.cancel_all(symbol=symbol, extra_data=extra_data, **kwargs)
+
     def get_order_book(self) -> RequestData:
         """Call official `GET /open-api/od/v1/orders/book`."""
         return self.request(
+            "get_order_book",
+            operation_kind="read",
+            normalize_func=self._normalize_orders,
+        )
+
+    async def async_get_order_book(self) -> RequestData:
+        return await self.async_request(
             "get_order_book",
             operation_kind="read",
             normalize_func=self._normalize_orders,
@@ -972,6 +1266,12 @@ class AliceBlueRequestDataStock(AliceBlueRequestData):
     ) -> RequestData:
         del symbol, extra_data, kwargs
         return self.get_order_book()
+
+    async def async_get_open_orders(
+        self, symbol: Any = None, extra_data: Any = None, **kwargs: Any
+    ) -> RequestData:
+        del symbol, extra_data, kwargs
+        return await self.async_get_order_book()
 
     def get_order_history(self, broker_order_id: str, *, symbol: str = "") -> RequestData:
         """Call official `POST /open-api/od/v1/orders/history` (idempotent read POST)."""
@@ -990,6 +1290,24 @@ class AliceBlueRequestDataStock(AliceBlueRequestData):
             normalize_func=self._normalize_orders,
         )
 
+    async def async_get_order_history(
+        self, broker_order_id: str, *, symbol: str = ""
+    ) -> RequestData:
+        if isinstance(broker_order_id, bool):
+            raise ContractError("[ALICEBLUE] brokerOrderId must not be bool (EC945)")
+        boid = validate_no_control_chars(
+            str(broker_order_id or "").strip(), field_name="brokerOrderId"
+        )
+        if not boid:
+            raise ContractError("[ALICEBLUE] brokerOrderId is required for orders/history (EC945)")
+        return await self.async_request(
+            "get_order_history",
+            body={"brokerOrderId": boid},
+            extra_data={"symbol_name": symbol},
+            operation_kind="read",
+            normalize_func=self._normalize_orders,
+        )
+
     def query_order(
         self, symbol: Any, order_id: Any, extra_data: Any = None, **kwargs: Any
     ) -> RequestData:
@@ -998,9 +1316,24 @@ class AliceBlueRequestDataStock(AliceBlueRequestData):
             raise ContractError("[ALICEBLUE] brokerOrderId must not be bool (EC945)")
         return self.get_order_history(str(order_id), symbol=str(symbol or ""))
 
+    async def async_query_order(
+        self, symbol: Any, order_id: Any, extra_data: Any = None, **kwargs: Any
+    ) -> RequestData:
+        del extra_data, kwargs
+        if isinstance(order_id, bool):
+            raise ContractError("[ALICEBLUE] brokerOrderId must not be bool (EC945)")
+        return await self.async_get_order_history(str(order_id), symbol=str(symbol or ""))
+
     def get_trade_book(self) -> RequestData:
         """Call official `GET /open-api/od/v1/orders/trades`."""
         return self.request(
+            "get_trade_book",
+            operation_kind="read",
+            normalize_func=self._normalize_trades,
+        )
+
+    async def async_get_trade_book(self) -> RequestData:
+        return await self.async_request(
             "get_trade_book",
             operation_kind="read",
             normalize_func=self._normalize_trades,
@@ -1017,6 +1350,18 @@ class AliceBlueRequestDataStock(AliceBlueRequestData):
     ) -> RequestData:
         del symbol, count, start_time, end_time, extra_data, kwargs
         return self.get_trade_book()
+
+    async def async_get_deals(
+        self,
+        symbol: Any = None,
+        count: int = 100,
+        start_time: Any = None,
+        end_time: Any = None,
+        extra_data: Any = None,
+        **kwargs: Any,
+    ) -> RequestData:
+        del symbol, count, start_time, end_time, extra_data, kwargs
+        return await self.async_get_trade_book()
 
     def check_order_margin(
         self,
@@ -1252,9 +1597,29 @@ class AliceBlueRequestDataStock(AliceBlueRequestData):
             normalize_func=self._normalize_positions,
         )
 
+    async def async_get_holdings(self, product: str = "CNC") -> RequestData:
+        prod = validate_no_control_chars(
+            str(product or "CNC").strip().upper(), field_name="product"
+        )
+        if prod not in {"CNC", "MTF"}:
+            raise ContractError("[ALICEBLUE] holdings product must be 'CNC' or 'MTF'")
+        key = "get_holdings_cnc" if prod == "CNC" else "get_holdings_mtf"
+        return await self.async_request(
+            key,
+            operation_kind="read",
+            normalize_func=self._normalize_positions,
+        )
+
     def get_positions(self) -> RequestData:
         """Call official `GET /open-api/od/v1/positions`."""
         return self.request(
+            "get_positions",
+            operation_kind="read",
+            normalize_func=self._normalize_positions,
+        )
+
+    async def async_get_positions(self) -> RequestData:
+        return await self.async_request(
             "get_positions",
             operation_kind="read",
             normalize_func=self._normalize_positions,
@@ -1265,6 +1630,12 @@ class AliceBlueRequestDataStock(AliceBlueRequestData):
     ) -> RequestData:
         del symbol, extra_data, kwargs
         return self.get_positions()
+
+    async def async_get_position(
+        self, symbol: str | None = None, extra_data: Any = None, **kwargs: Any
+    ) -> RequestData:
+        del symbol, extra_data, kwargs
+        return await self.async_get_positions()
 
     def square_off_position(
         self,
@@ -1361,15 +1732,40 @@ class AliceBlueRequestDataStock(AliceBlueRequestData):
             normalize_func=self._normalize_account,
         )
 
+    async def async_get_limits(self) -> RequestData:
+        return await self.async_request(
+            "get_limits",
+            extra_data={"account_id": self.user_id},
+            operation_kind="read",
+            normalize_func=self._normalize_account,
+        )
+
     def get_account(
         self, symbol: Any = "ALL", extra_data: Any = None, **kwargs: Any
     ) -> RequestData:
         del symbol, extra_data, kwargs
         return self.get_limits()
 
+    async def async_get_account(
+        self, symbol: Any = "ALL", extra_data: Any = None, **kwargs: Any
+    ) -> RequestData:
+        del symbol, extra_data, kwargs
+        return await self.async_get_limits()
+
     def get_balance(self, symbol: Any = None, extra_data: Any = None, **kwargs: Any) -> RequestData:
         del symbol, extra_data, kwargs
         return self.request(
+            "get_limits",
+            extra_data={"account_id": self.user_id},
+            operation_kind="read",
+            normalize_func=self._normalize_balance,
+        )
+
+    async def async_get_balance(
+        self, symbol: Any = None, extra_data: Any = None, **kwargs: Any
+    ) -> RequestData:
+        del symbol, extra_data, kwargs
+        return await self.async_request(
             "get_limits",
             extra_data={"account_id": self.user_id},
             operation_kind="read",
