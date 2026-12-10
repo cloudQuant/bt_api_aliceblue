@@ -5,7 +5,11 @@ from __future__ import annotations
 from bt_api_aliceblue.containers._helpers import extract_limits_metrics, extract_result_rows
 from bt_api_aliceblue.containers.accounts import AliceBlueAccountData, AliceBlueBalanceData
 from bt_api_aliceblue.containers.bars import AliceBlueBarData
-from bt_api_aliceblue.containers.orderbooks import AliceBlueOrderBookData, parse_noren_depth_levels
+from bt_api_aliceblue.containers.orderbooks import (
+    AliceBlueOrderBookData,
+    merge_noren_depth_frame,
+    parse_noren_depth_levels,
+)
 from bt_api_aliceblue.containers.orders import (
     AliceBlueOrderData,
     extract_aliceblue_order_row,
@@ -36,5 +40,6 @@ __all__ = [
     "extract_limits_metrics",
     "extract_result_rows",
     "map_aliceblue_container_order_status",
+    "merge_noren_depth_frame",
     "parse_noren_depth_levels",
 ]

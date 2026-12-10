@@ -919,3 +919,140 @@ def test_bhs06_paper_short_margin_conservation_dup_coid_stop_orders_and_cross_sy
         )
         assert cross_out.status == WriteStatus.SENT
         assert cross_out.order is not None and cross_out.order.status == OrderLifecycleStatus.FILLED
+
+
+def test_bhs07_ws_4mib_frame_cap_cold_delta_crossed_book_gap_unsubscribe_and_order_ws() -> None:
+    import json
+
+    from bt_api_base.contracts.envelopes import StreamGapNotice
+
+    from bt_api_aliceblue.typed_ports import MAX_WS_FRAME_BYTES
+
+    stream = create_aliceblue_stream_port("ALICEBLUE___STK", account_id=DEMO_USER_ID)
+    stream.start()
+    assert stream.is_healthy is True
+
+    # 1. Oversized (> 4 MiB) raw frame emits StreamGapNotice & flags recovery_required=True
+    giant_frame = b'{"t":"tf","pad":"' + (b"A" * (MAX_WS_FRAME_BYTES + 32)) + b'"}'
+    gap_ev1 = stream.handle_raw_frame(giant_frame)
+    assert gap_ev1 is not None and isinstance(gap_ev1.payload, StreamGapNotice)
+    assert gap_ev1.payload.reason == "oversized_ws_frame"
+    assert stream.is_healthy is False
+    assert stream.poll_events(after_sequence=0).recovery_required is True
+    stream.mark_reconciled()
+    assert stream.is_healthy is True
+
+    # 2. Cold `df` depth delta without `dk` baseline MUST emit StreamGapNotice (no partial book)
+    ws_frames = load_golden("ws_frames.json")
+    cold_gap = stream.handle_raw_frame(json.dumps(ws_frames["noren_depth_delta"]))
+    assert cold_gap is not None and isinstance(cold_gap.payload, StreamGapNotice)
+    assert "cold_depth_delta" in cold_gap.payload.reason
+    assert stream.is_healthy is False
+    stream.mark_reconciled()
+
+    # 3. `dk` baseline + `df` level-0 clearing + crossed book StreamGapNotice & cache eviction
+    dk_ev = stream.handle_raw_frame(json.dumps(ws_frames["noren_depth_ack"]))
+    assert dk_ev is not None and isinstance(dk_ev.payload, OrderBookSnapshot)
+    assert len(dk_ev.payload.bids) == 5
+
+    # Level-0 clear on bid level 1 (`bq1: "0"`) removes bp1=76.30 so top bid becomes bp2=76.25
+    clear_ev = stream.ingest_ws_message(
+        {"t": "df", "e": "NFO", "tk": "54957", "ft": "1786948220", "bq1": "0"}
+    )
+    assert clear_ev is not None and isinstance(clear_ev.payload, OrderBookSnapshot)
+    assert len(clear_ev.payload.bids) == 4
+    assert clear_ev.payload.bids[0][0] == Decimal("76.25")
+
+    # Crossed book (`sp1: "76.10" <= bp2: "76.25"`) clears poisoned book & emits StreamGapNotice
+    cross_ev = stream.ingest_ws_message(
+        {"t": "df", "e": "NFO", "tk": "54957", "ft": "1786948225", "sp1": "76.10", "sq1": "100"}
+    )
+    assert cross_ev is not None and isinstance(cross_ev.payload, StreamGapNotice)
+    assert "crossed_orderbook" in cross_ev.payload.reason
+    assert stream.is_healthy is False
+    stream.mark_reconciled()
+
+    # 4. Unsubscribe builds NorenWS `t='u'` and `t='ud'` frames
+    stream.subscribe(["tick:NSE:22", "depth:NFO:54957", "orders"])
+    removed = stream.unsubscribe(["tick:NSE:22", "depth:NFO:54957", "orders"])
+    assert removed == ("tick:NSE:22", "depth:NFO:54957", "orders")
+    unsub_frames = stream.build_noren_unsubscription_frames()
+    assert {"k": "NSE|22", "t": "u"} in unsub_frames
+    assert {"k": "NFO|54957", "t": "ud"} in unsub_frames
+    assert stream.build_noren_subscription_frames() == []
+
+    # 5. Driver `ingest_order_ws_frame` reconciles DirectWriter & emits private OrderSnapshot
+    manifest = build_manifest()
+    desc = manifest.routes["ALICEBLUE___STK"]
+    feed = AliceBlueRequestDataStock(
+        environment="sandbox",
+        custom_rest_url=SANDBOX_TEST_BASE_URL,
+        user_id=DEMO_USER_ID,
+        user_session=DEMO_USER_SESSION,
+        transport=build_aliceblue_mock_transport(),
+    )
+    emitted: list[tuple[str | None, object]] = []
+
+    def _sink(**kwargs: Any) -> None:
+        emitted.append((kwargs.get("strategy_scope"), kwargs["payload"]))
+
+    with AliceBlueLiveRouteDriver(
+        manifest=manifest,
+        descriptor=desc,
+        route_config=_StubRouteConfig(environment="sandbox", write_enabled=True),
+        event_sink=_sink,
+        feed=feed,
+    ) as driver:
+        # Cold `df` on driver also emits StreamGapNotice
+        drv_gap = driver.ingest_noren_ws_frame(ws_frames["noren_depth_delta"])
+        assert isinstance(drv_gap, StreamGapNotice)
+
+        g_place = _issue_driver_grant(driver, intent_id="bhs07-p", client_order_id="ws-coid-1")
+        p_out = driver.send_single_write(
+            g_place,
+            "place_order",
+            OrderRequest(
+                symbol="NSE:22",
+                side=OrderSide.BUY,
+                order_type=OrderType.LIMIT,
+                quantity=Decimal("30"),
+                quantity_unit="shares",
+                price=Decimal("1350.00"),
+                client_order_id="ws-coid-1",
+                strategy_id="strat-ws",
+            ),
+        )
+        assert p_out.order is not None
+        boid = p_out.order.order_id
+
+        om_snap = driver.ingest_order_ws_frame(
+            {
+                "t": "om",
+                "norenordno": boid,
+                "exch": "NSE",
+                "token": "22",
+                "trantype": "B",
+                "prctyp": "LIMIT",
+                "qty": "30",
+                "fillshares": "30",
+                "prc": "1350.00",
+                "avgprc": "1349.95",
+                "status": "COMPLETE",
+                "remarks": "ws-coid-1",
+            }
+        )
+        assert om_snap is not None
+        assert om_snap.status == OrderLifecycleStatus.FILLED
+        assert om_snap.client_order_id == "ws-coid-1"
+        assert om_snap.strategy_id == "strat-ws"
+        assert ("strat-ws", om_snap) in emitted
+
+        # DirectWriter now knows order is FILLED -> subsequent cancel rejected pre-wire (EC997)
+        g_can = _issue_driver_grant(driver, intent_id="bhs07-c", client_order_id="ws-can-1")
+        c_out = driver.send_single_write(
+            g_can,
+            "cancel_order",
+            CancelOrderRequest(symbol="NSE:22", client_order_id="ws-coid-1"),
+        )
+        assert c_out.status == WriteStatus.DEFINITE_REJECT
+        assert c_out.error_code == "EC997"

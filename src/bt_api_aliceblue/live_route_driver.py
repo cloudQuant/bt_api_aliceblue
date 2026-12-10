@@ -30,6 +30,7 @@ from typing import Any, Self, TypeVar
 from urllib.parse import urlparse
 
 import httpx
+from bt_api_base.contracts.envelopes import StreamGapNotice
 from bt_api_base.contracts.errors import (
     CapabilityNotSupportedError,
     ContractError,
@@ -69,6 +70,7 @@ from bt_api_aliceblue.containers import (
     AliceBlueTickerData,
     extract_limits_metrics,
     extract_result_rows,
+    merge_noren_depth_frame,
 )
 from bt_api_aliceblue.direct_write_provider import (
     AliceBlueDirectWriteProvider,
@@ -459,20 +461,46 @@ class AliceBlueLiveRouteDriver(AliceBluePaperExecutionMixin):
             return None
         msg_type = str(frame.get("t") or "").strip().lower()
         exch = str(frame.get("e") or "").strip().upper()
-        tok = str(frame.get("tk") or "").strip()
-        if not exch or not tok or not tok.isdigit():
+        raw_tok = frame.get("tk")
+        tok = "" if isinstance(raw_tok, bool) else str(raw_tok or "").strip()
+        if not exch or not tok or not tok.isdigit() or int(tok) <= 0:
             return None
         canon = self.canonical_symbol(f"{exch}:{tok}")
 
         if msg_type in {"dk", "df"}:
             with self._lock:
-                merged = dict(self._depth_frames.get(canon, {})) if msg_type == "df" else {}
-                merged.update(frame)
-                self._cache_put_locked(self._depth_frames, canon, merged)
+                if msg_type == "df" and canon not in self._depth_frames:
+                    self._books.pop(canon, None)
+                    gap = StreamGapNotice(
+                        route=self.descriptor.route_key,
+                        stream_epoch="driver-ws",
+                        expected_sequence=1,
+                        observed_sequence=1,
+                        recovery_required=True,
+                        reason=f"cold_depth_delta:{canon}",
+                    )
+                    self._emit_event(strategy_scope=None, payload=gap, allow_coalesce=False)
+                    return gap
+                baseline = self._depth_frames.get(canon, {}) if msg_type == "df" else {}
+                merged = merge_noren_depth_frame(baseline, frame)
             ob = AliceBlueOrderBookData(merged, canon, "STK", has_been_json_encoded=True)
             bids, asks = ob.extract_decimal_levels()
             if bids and asks and bids[0][0] >= asks[0][0]:
-                return None
+                with self._lock:
+                    self._depth_frames.pop(canon, None)
+                    self._books.pop(canon, None)
+                gap = StreamGapNotice(
+                    route=self.descriptor.route_key,
+                    stream_epoch="driver-ws",
+                    expected_sequence=1,
+                    observed_sequence=1,
+                    recovery_required=True,
+                    reason=f"crossed_orderbook:{canon}",
+                )
+                self._emit_event(strategy_scope=None, payload=gap, allow_coalesce=False)
+                return gap
+            with self._lock:
+                self._cache_put_locked(self._depth_frames, canon, merged)
             book_snap = OrderBookSnapshot(
                 route=self.descriptor.route_key,
                 symbol=canon,
@@ -506,6 +534,52 @@ class AliceBlueLiveRouteDriver(AliceBluePaperExecutionMixin):
             self.seed_ticker(tk_snap)
             return tk_snap
         return None
+
+    def ingest_order_ws_frame(
+        self,
+        frame: Mapping[str, Any],
+        *,
+        account_id: str | None = None,
+    ) -> OrderSnapshot | None:
+        """Ingest an OrderNotify WS `t='om'` frame, reconcile DirectWriter, and emit event."""
+        if not isinstance(frame, Mapping):
+            return None
+        msg_type = str(frame.get("t") or "").strip().lower()
+        if msg_type != "om" and "norenordno" not in frame and "brokerOrderId" not in frame:
+            return None
+        raw_oid = frame.get("norenordno") or frame.get("brokerOrderId")
+        if isinstance(raw_oid, bool):
+            return None
+        oid = str(raw_oid or "").strip()
+        if not oid:
+            return None
+        acct = account_id or self._account_id
+        tracked = self._direct_writer.lookup_tracked_order(order_id=oid, account_id=acct)
+        exch = str(frame.get("exch") or frame.get("exchange") or "").strip().upper()
+        raw_inst = frame.get("instrumentId") or frame.get("token")
+        inst_str = "" if isinstance(raw_inst, bool) else str(raw_inst or "").strip()
+        if exch and inst_str.isdigit() and int(inst_str) > 0:
+            sym_fb = f"{exch}:{inst_str}"
+        elif tracked is not None:
+            sym_fb = tracked.symbol
+        else:
+            return None
+        tag_raw = str(frame.get("orderTag") or frame.get("remarks") or "").strip() or None
+        coid = self._direct_writer.lookup_client_order_id(oid, tag=tag_raw, account_id=acct)
+        strat = self._direct_writer.lookup_strategy_id(oid)
+        snap = project_aliceblue_order_snapshot(
+            frame,
+            route=self.descriptor.route_key,
+            account_id=acct,
+            codec=self._codec,
+            symbol_fallback=sym_fb,
+            fallback_order_id=oid,
+            client_order_id=coid,
+            strategy_id=strat,
+        )
+        self._direct_writer.reconcile_order_snapshot(snap)
+        self._emit_event(strategy_scope=snap.strategy_id, payload=snap, allow_coalesce=False)
+        return snap
 
     # ------------------------------------------------------------------
     # Offline / Local Paper Deterministic Seeding Hooks

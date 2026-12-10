@@ -21,8 +21,35 @@ from bt_api_aliceblue.normalization import to_decimal
 
 __all__ = [
     "AliceBlueOrderBookData",
+    "merge_noren_depth_frame",
     "parse_noren_depth_levels",
 ]
+
+
+def merge_noren_depth_frame(
+    baseline: Mapping[str, Any],
+    delta: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Merge a NorenWS `dk`/`df` frame into `baseline`, clearing levels when qty/price hits 0."""
+    merged: dict[str, Any] = dict(baseline)
+    merged.update(delta)
+    for idx in range(1, 6):
+        bp_key, bq_key, bo_key = f"bp{idx}", f"bq{idx}", f"bo{idx}"
+        if (bq_key in delta and to_decimal(delta.get(bq_key), "0") <= Decimal("0")) or (
+            bp_key in delta and to_decimal(delta.get(bp_key), "0") <= Decimal("0")
+        ):
+            merged.pop(bp_key, None)
+            merged.pop(bq_key, None)
+            merged.pop(bo_key, None)
+
+        sp_key, sq_key, so_key = f"sp{idx}", f"sq{idx}", f"so{idx}"
+        if (sq_key in delta and to_decimal(delta.get(sq_key), "0") <= Decimal("0")) or (
+            sp_key in delta and to_decimal(delta.get(sp_key), "0") <= Decimal("0")
+        ):
+            merged.pop(sp_key, None)
+            merged.pop(sq_key, None)
+            merged.pop(so_key, None)
+    return merged
 
 
 def parse_noren_depth_levels(
@@ -32,7 +59,6 @@ def parse_noren_depth_levels(
     bid_map: dict[Decimal, tuple[Decimal, int]] = {}
     ask_map: dict[Decimal, tuple[Decimal, int]] = {}
 
-    # Support both NorenWS `bp1..bp5` / `sp1..sp5` and explicit `bids`/`asks` list format
     for idx in range(1, 6):
         bp_raw = frame.get(f"bp{idx}")
         bq_raw = frame.get(f"bq{idx}")
@@ -95,9 +121,8 @@ class AliceBlueOrderBookData(OrderBookData):
         frame = self.order_book_data if isinstance(self.order_book_data, Mapping) else {}
         exch = str(frame.get("e") or frame.get("exchange") or "").strip().upper()
         tok = frame.get("tk") or frame.get("token")
-        self.order_book_symbol_name = (
-            f"{exch}:{tok}" if (exch and tok not in (None, "", 0, "0")) else self.symbol_name
-        )
+        tok_valid = not isinstance(tok, bool) and tok not in (None, "", 0, "0", "--")
+        self.order_book_symbol_name = f"{exch}:{tok}" if (exch and tok_valid) else self.symbol_name
 
         bids, asks = parse_noren_depth_levels(frame)
         self.bid_price_list = [float(px) for px, _qty, _cnt in bids]
@@ -113,8 +138,7 @@ class AliceBlueOrderBookData(OrderBookData):
         self,
     ) -> tuple[tuple[tuple[Decimal, Decimal], ...], tuple[tuple[Decimal, Decimal], ...]]:
         """Return exact `(bids, asks)` tuples in INR `Decimal` without float loss."""
-        if not self.has_been_init_data:
-            self.init_data()
+        self._ensure_init()
         frame = self.order_book_data if isinstance(self.order_book_data, Mapping) else {}
         bids, asks = parse_noren_depth_levels(frame)
         return (

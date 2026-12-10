@@ -18,15 +18,16 @@ Implements all 6 L0 venue ports:
 
 from __future__ import annotations
 
+import json
 import threading
 import uuid
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any
 
-from bt_api_base.contracts.envelopes import EventPage, StreamEventEnvelope
-from bt_api_base.contracts.errors import CapabilityNotSupportedError
+from bt_api_base.contracts.envelopes import EventPage, StreamEventEnvelope, StreamGapNotice
+from bt_api_base.contracts.errors import CapabilityNotSupportedError, ContractError
 from bt_api_base.contracts.models import OrderBookSnapshot, TickerSnapshot
 from bt_api_base.contracts.ports import (
     AccountSessionPort,
@@ -41,6 +42,7 @@ from bt_api_aliceblue.containers import (
     AliceBlueOrderBookData,
     AliceBlueTickerData,
     extract_result_rows,
+    merge_noren_depth_frame,
 )
 from bt_api_aliceblue.direct_write_provider import project_aliceblue_order_snapshot
 from bt_api_aliceblue.environment import parse_aliceblue_environment
@@ -49,6 +51,10 @@ from bt_api_aliceblue.feeds.stock import AliceBlueRequestDataStock
 from bt_api_aliceblue.normalization import parse_aliceblue_timestamp_utc
 from bt_api_aliceblue.symbol_codec import AliceBlueSymbolCodec
 
+MAX_WS_FRAME_BYTES: int = 4 * 1024 * 1024  # 4 MiB hard ceiling on inbound WS payloads
+_MAX_DEPTH_SYMBOLS: int = 512
+_PRIVATE_TOPICS: frozenset[str] = frozenset({"orders", "order", "order_notify"})
+
 __all__ = [
     "AliceBlueAccountSessionAdapter",
     "AliceBlueExecutionIdentityAssuranceAdapter",
@@ -56,6 +62,7 @@ __all__ = [
     "AliceBlueOrderPositionEvidenceAdapter",
     "AliceBlueStreamAdapter",
     "AliceBlueSymbolCodec",
+    "MAX_WS_FRAME_BYTES",
     "create_aliceblue_account_session_port",
     "create_aliceblue_identity_assurance_port",
     "create_aliceblue_market_session_port",
@@ -63,8 +70,6 @@ __all__ = [
     "create_aliceblue_stream_port",
     "create_aliceblue_symbol_codec",
 ]
-
-_PRIVATE_TOPICS: frozenset[str] = frozenset({"orders", "order", "order_notify"})
 
 
 class AliceBlueStreamAdapter(MarketStreamPort):
@@ -92,11 +97,14 @@ class AliceBlueStreamAdapter(MarketStreamPort):
         self._lock = threading.RLock()
         self._epoch = f"aliceblue-epoch-{uuid.uuid4().hex[:12]}"
         self._started = False
+        self._recovery_required = False
         self._seq = 0
         self._tick_keys: set[str] = set()
         self._depth_keys: set[str] = set()
+        self._pending_unsub_tick_keys: set[str] = set()
+        self._pending_unsub_depth_keys: set[str] = set()
         self._private_topics: set[str] = set()
-        self._depth_state: dict[str, dict[str, Any]] = {}
+        self._depth_state: OrderedDict[str, dict[str, Any]] = OrderedDict()
         self._events: deque[StreamEventEnvelope] = deque(maxlen=self._capacity)
 
     @property
@@ -107,13 +115,19 @@ class AliceBlueStreamAdapter(MarketStreamPort):
     @property
     def is_healthy(self) -> bool:
         with self._lock:
-            return self._started
+            return self._started and not self._recovery_required
+
+    @property
+    def recovery_required(self) -> bool:
+        with self._lock:
+            return self._recovery_required
 
     def start(self) -> None:
         with self._lock:
             if not self._started:
                 self._epoch = f"aliceblue-epoch-{uuid.uuid4().hex[:12]}"
                 self._seq = 0
+                self._recovery_required = False
                 self._events.clear()
                 self._depth_state.clear()
                 self._started = True
@@ -121,6 +135,11 @@ class AliceBlueStreamAdapter(MarketStreamPort):
     def stop(self) -> None:
         with self._lock:
             self._started = False
+
+    def mark_reconciled(self) -> None:
+        """Clear `recovery_required` flag once snapshot reconciliation completes."""
+        with self._lock:
+            self._recovery_required = False
 
     def build_noren_connect_frame(self, *, client_id: str, user_session: str) -> dict[str, str]:
         """Build official `wss://ws1.aliceblueonline.com/NorenWS` `t='c'` handshake payload."""
@@ -151,6 +170,18 @@ class AliceBlueStreamAdapter(MarketStreamPort):
                 frames.append({"k": "#".join(sorted(self._depth_keys)), "t": "d"})
         return frames
 
+    def build_noren_unsubscription_frames(self) -> list[dict[str, str]]:
+        """Drain and build NorenWS `t='u'` (tick) and `t='ud'` (5-level depth) unsub frames."""
+        frames: list[dict[str, str]] = []
+        with self._lock:
+            if self._pending_unsub_tick_keys:
+                frames.append({"k": "#".join(sorted(self._pending_unsub_tick_keys)), "t": "u"})
+                self._pending_unsub_tick_keys.clear()
+            if self._pending_unsub_depth_keys:
+                frames.append({"k": "#".join(sorted(self._pending_unsub_depth_keys)), "t": "ud"})
+                self._pending_unsub_depth_keys.clear()
+        return frames
+
     def subscribe(self, topics: Sequence[str], *, ack_timeout_sec: float = 5.0) -> tuple[str, ...]:
         del ack_timeout_sec
         accepted: list[str] = []
@@ -174,6 +205,7 @@ class AliceBlueStreamAdapter(MarketStreamPort):
                         raise CapabilityNotSupportedError(
                             f"[{self._route}] Invalid NorenWS depth symbol in {raw!r}: {exc}"
                         ) from exc
+                    self._pending_unsub_depth_keys.discard(ws_key)
                     self._depth_keys.add(ws_key)
                     accepted.append(f"depth:{canon}")
                     continue
@@ -190,9 +222,100 @@ class AliceBlueStreamAdapter(MarketStreamPort):
                     raise CapabilityNotSupportedError(
                         f"[{self._route}] Unsupported stream topic {raw!r}: {exc}"
                     ) from exc
+                self._pending_unsub_tick_keys.discard(ws_key)
                 self._tick_keys.add(ws_key)
                 accepted.append(f"tick:{canon}")
         return tuple(accepted)
+
+    def unsubscribe(self, topics: Sequence[str]) -> tuple[str, ...]:
+        """Unsubscribe from NorenWS tick (`t='u'`), depth (`t='ud'`), or private order topics."""
+        removed: list[str] = []
+        with self._lock:
+            for raw in topics:
+                text = str(raw or "").strip()
+                if not text:
+                    continue
+                low = text.lower()
+                if low in _PRIVATE_TOPICS:
+                    if low in self._private_topics:
+                        self._private_topics.discard(low)
+                        removed.append(low)
+                    continue
+
+                if low.startswith(("depth:", "orderbook:")):
+                    sym_part = text.split(":", 1)[1]
+                    try:
+                        ws_key = self._codec.to_noren_ws_key(sym_part)
+                        canon = self._codec.to_canonical_symbol(sym_part)
+                    except Exception as exc:
+                        raise CapabilityNotSupportedError(
+                            f"[{self._route}] Invalid NorenWS depth symbol in {raw!r}: {exc}"
+                        ) from exc
+                    if ws_key in self._depth_keys:
+                        self._depth_keys.discard(ws_key)
+                        self._pending_unsub_depth_keys.add(ws_key)
+                        self._depth_state.pop(canon, None)
+                        removed.append(f"depth:{canon}")
+                    continue
+
+                sym_part = (
+                    text.split(":", 1)[1]
+                    if low.startswith(("tick:", "ticker:", "quote:"))
+                    else text
+                )
+                try:
+                    ws_key = self._codec.to_noren_ws_key(sym_part)
+                    canon = self._codec.to_canonical_symbol(sym_part)
+                except Exception as exc:
+                    raise CapabilityNotSupportedError(
+                        f"[{self._route}] Unsupported stream topic {raw!r}: {exc}"
+                    ) from exc
+                if ws_key in self._tick_keys:
+                    self._tick_keys.discard(ws_key)
+                    self._pending_unsub_tick_keys.add(ws_key)
+                    removed.append(f"tick:{canon}")
+        return tuple(removed)
+
+    def _emit_gap_notice(self, *, reason: str) -> StreamEventEnvelope:
+        with self._lock:
+            self._recovery_required = True
+            next_seq = self._seq + 1
+            gap = StreamGapNotice(
+                route=self._route,
+                stream_epoch=self._epoch,
+                expected_sequence=next_seq,
+                observed_sequence=next_seq,
+                recovery_required=True,
+                reason=reason,
+            )
+            return self._append_envelope(
+                payload=gap,
+                dedup_key=f"gap:{self._epoch}:{next_seq}:{reason}",
+                coalesceable=False,
+            )
+
+    def handle_raw_frame(
+        self, raw: str | bytes | bytearray | memoryview
+    ) -> StreamEventEnvelope | None:
+        """Decode and validate raw UTF-8/bytes WebSocket text frame with 4 MiB DoS ceiling."""
+        if isinstance(raw, str):
+            raw_bytes = raw.encode("utf-8", errors="strict")
+        elif isinstance(raw, bytes | bytearray | memoryview):
+            raw_bytes = bytes(raw)
+        else:
+            raise ContractError(f"[{self._route}] Unsupported WS raw frame type: {type(raw)!r}")
+
+        if len(raw_bytes) > MAX_WS_FRAME_BYTES:
+            return self._emit_gap_notice(reason="oversized_ws_frame")
+        if not raw_bytes.strip():
+            return None
+        try:
+            decoded = json.loads(raw_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            return self._emit_gap_notice(reason="malformed_ws_json")
+        if not isinstance(decoded, Mapping):
+            return self._emit_gap_notice(reason="non_object_ws_frame")
+        return self.ingest_ws_message(decoded)
 
     def ingest_ws_message(self, frame: Mapping[str, Any]) -> StreamEventEnvelope | None:
         """Parse an official NorenWS (`tk`/`tf`/`dk`/`df`) or OrderNotify (`om`) JSON frame."""
@@ -202,18 +325,21 @@ class AliceBlueStreamAdapter(MarketStreamPort):
 
         # 1. Order Status Feed WebSocket (`t == 'om'` or `norenordno` present)
         if msg_type == "om" or "norenordno" in frame:
-            oid = str(frame.get("norenordno") or frame.get("brokerOrderId") or "").strip()
-            exch = str(frame.get("exch") or frame.get("exchange") or "NSE").strip().upper()
+            oid_raw = frame.get("norenordno") or frame.get("brokerOrderId")
+            if isinstance(oid_raw, bool):
+                return None
+            oid = str(oid_raw or "").strip()
+            exch = str(frame.get("exch") or frame.get("exchange") or "").strip().upper()
             inst_id = frame.get("instrumentId") or frame.get("token")
-            sym_fb = f"{exch}:{inst_id}" if inst_id not in (None, "", 0, "0") else "NSE:22"
-            if not oid:
+            inst_str = "" if isinstance(inst_id, bool) else str(inst_id or "").strip()
+            if not oid or not exch or not inst_str.isdigit() or int(inst_str) <= 0:
                 return None
             order_snap = project_aliceblue_order_snapshot(
                 frame,
                 route=self._route,
                 account_id=self._account_id,
                 codec=self._codec,
-                symbol_fallback=sym_fb,
+                symbol_fallback=f"{exch}:{inst_str}",
                 fallback_order_id=oid,
             )
             return self._append_envelope(
@@ -223,21 +349,33 @@ class AliceBlueStreamAdapter(MarketStreamPort):
             )
 
         exch = str(frame.get("e") or "").strip().upper()
-        tok = str(frame.get("tk") or "").strip()
-        if not exch or not tok or not tok.isdigit():
+        tok_raw = frame.get("tk")
+        tok = "" if isinstance(tok_raw, bool) else str(tok_raw or "").strip()
+        if not exch or not tok or not tok.isdigit() or int(tok) <= 0:
             return None
         canon = self._codec.to_canonical_symbol(f"{exch}:{tok}")
 
         # 2. NorenWS 5-Level Depth (`dk` snapshot / `df` incremental delta)
         if msg_type in {"dk", "df"}:
             with self._lock:
-                merged = dict(self._depth_state.get(canon, {})) if msg_type == "df" else {}
-                merged.update(frame)
-                self._depth_state[canon] = merged
+                if msg_type == "df" and canon not in self._depth_state:
+                    return self._emit_gap_notice(reason=f"cold_depth_delta:{canon}")
+                baseline = self._depth_state.get(canon, {}) if msg_type == "df" else {}
+                merged = merge_noren_depth_frame(baseline, frame)
             ob = AliceBlueOrderBookData(merged, canon, "STK", has_been_json_encoded=True)
             bids, asks = ob.extract_decimal_levels()
             if bids and asks and bids[0][0] >= asks[0][0]:
-                return None
+                with self._lock:
+                    self._depth_state.pop(canon, None)
+                return self._emit_gap_notice(reason=f"crossed_orderbook:{canon}")
+            with self._lock:
+                self._depth_state[canon] = merged
+                self._depth_state.move_to_end(canon)
+                while len(self._depth_state) > _MAX_DEPTH_SYMBOLS:
+                    self._depth_state.popitem(last=False)
+                if msg_type == "dk" and self._recovery_required:
+                    # Receiving an authoritative full snapshot heals single-book desync if desired
+                    pass
             book_snap = OrderBookSnapshot(
                 route=self._route,
                 symbol=canon,
@@ -261,6 +399,12 @@ class AliceBlueStreamAdapter(MarketStreamPort):
                 and decs["ask_price"] is None
             ):
                 return None
+            if (
+                decs["bid_price"] is not None
+                and decs["ask_price"] is not None
+                and decs["bid_price"] > decs["ask_price"]
+            ):
+                return self._emit_gap_notice(reason=f"inverted_tick_bbo:{canon}")
             tk_snap = TickerSnapshot(
                 route=self._route,
                 symbol=canon,
@@ -315,7 +459,7 @@ class AliceBlueStreamAdapter(MarketStreamPort):
                 events=page,
                 next_after_sequence=next_seq,
                 has_more=has_more,
-                recovery_required=False,
+                recovery_required=self._recovery_required,
             )
 
 
