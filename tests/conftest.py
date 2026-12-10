@@ -105,14 +105,7 @@ def build_aliceblue_mock_transport(
             200, json=load_golden("modify_order_success.json")
         ),
         "/open-api/od/v1/orders/cancel": lambda _req: httpx.Response(
-            200,
-            json={
-                "status": "Ok",
-                "message": "Success",
-                "result": [
-                    {"brokerOrderId": "26081900044170", "requestTime": "10:27:00 19-08-2026"}
-                ],
-            },
+            200, json=load_golden("cancel_order_success.json")
         ),
         "/open-api/od/v1/orders/trades": lambda _req: httpx.Response(
             200, json=load_golden("trade_book.json")
@@ -130,26 +123,7 @@ def build_aliceblue_mock_transport(
             200, json=load_golden("place_order_success.json")
         ),
         "/open-api/od/v1/orders/gtt/orderbook": lambda _req: httpx.Response(
-            200,
-            json={
-                "status": "Ok",
-                "message": "Success",
-                "result": [
-                    {
-                        "brokerOrderId": "GTT260819001",
-                        "exchange": "NSE",
-                        "instrumentId": "22",
-                        "tradingSymbol": "ACC-EQ",
-                        "transactionType": "BUY",
-                        "quantity": 10,
-                        "price": 1300.0,
-                        "orderType": "LIMIT",
-                        "product": "LONGTERM",
-                        "validity": "GTT",
-                        "orderStatus": "OPEN",
-                    }
-                ],
-            },
+            200, json=load_golden("gtt_order_book.json")
         ),
         "/open-api/od/v1/orders/gtt/modify": lambda _req: httpx.Response(
             200, json=load_golden("modify_order_success.json")

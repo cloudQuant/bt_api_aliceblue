@@ -584,3 +584,74 @@ class TestAliceBlueVenueContractSuite(BaseVenueContractSuite):
         assert isinstance(bids_after, list) and len(bids_after) == 5
         assert isinstance(asks_after, list) and len(asks_after) == 5
         assert isinstance(nums_after, list) and len(nums_after) == 5
+
+    def test_ocr10_pep562_lazy_package_exports_gitignore_hygiene_and_all_19_golden_files(
+        self,
+    ) -> None:
+        import importlib
+        import sys
+
+        import pytest
+
+        import bt_api_aliceblue
+
+        # 1. Fresh top-level `import bt_api_aliceblue` does NOT eagerly load `httpx` or `feeds`
+        saved_modules: dict[str, object] = {}
+        for mod_name in list(sys.modules):
+            if mod_name == "bt_api_aliceblue" or mod_name.startswith(
+                ("bt_api_aliceblue.", "httpx", "httpcore")
+            ):
+                saved_modules[mod_name] = sys.modules.pop(mod_name)
+        try:
+            fresh_pkg = importlib.import_module("bt_api_aliceblue")
+            assert fresh_pkg.__version__ == "1.0.0"
+            assert "httpx" not in sys.modules
+            assert "bt_api_aliceblue.feeds" not in sys.modules
+            assert "bt_api_aliceblue.feeds.request_base" not in sys.modules
+            assert "bt_api_aliceblue.live_route_driver" not in sys.modules
+            assert callable(fresh_pkg.build_manifest)
+            assert "bt_api_aliceblue.manifest" in sys.modules
+            assert "httpx" not in sys.modules
+        finally:
+            for mod_name in list(sys.modules):
+                if mod_name == "bt_api_aliceblue" or mod_name.startswith(
+                    ("bt_api_aliceblue.", "httpx", "httpcore")
+                ):
+                    sys.modules.pop(mod_name, None)
+            sys.modules.update(saved_modules)  # type: ignore[arg-type]
+
+        # Every symbol in `__all__` resolves cleanly and appears in `dir(bt_api_aliceblue)`
+        pkg_dir = set(dir(bt_api_aliceblue))
+        assert len(bt_api_aliceblue.__all__) == 46
+        for export_name in bt_api_aliceblue.__all__:
+            assert export_name in pkg_dir
+            assert getattr(bt_api_aliceblue, export_name) is not None
+        with pytest.raises(AttributeError):
+            _ = bt_api_aliceblue.__getattr__("NonExistentAliceBlueSymbol")
+
+        # 2. `.gitignore` protects secret files and tool caches
+        gitignore_text = (REPO_ROOT / ".gitignore").read_text(encoding="utf-8")
+        for required_pattern in (
+            ".mypy_cache/",
+            ".coverage",
+            "htmlcov/",
+            ".env",
+            ".env.*",
+            "*.pem",
+            "*.key",
+            "*credentials*.json",
+            "*secret*.json",
+        ):
+            assert required_pattern in gitignore_text
+
+        # 3. All 19 golden fixtures parse cleanly and are referenced across tests/conftest
+        golden_dir = REPO_ROOT / "tests" / "golden"
+        golden_files = sorted(p.name for p in golden_dir.glob("*.json"))
+        assert len(golden_files) == 19
+        test_sources = "\n".join(
+            p.read_text(encoding="utf-8") for p in sorted((REPO_ROOT / "tests").glob("*.py"))
+        )
+        for gf in golden_files:
+            loaded = load_golden(gf)
+            assert isinstance(loaded, dict | list)
+            assert gf in test_sources, f"Golden fixture {gf!r} is orphaned from test suite"
