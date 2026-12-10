@@ -279,3 +279,159 @@ def test_ec097_ip_restriction_definite_reject_vs_ec003_and_timeout_execution_unk
         assert timeout_attempts == 1
     finally:
         to_feed.disconnect()
+
+
+def test_bhs03_nested_result_error_html_4xx_unknown_tag_eviction_and_terminal_guards() -> None:
+    from bt_api_base.contracts.models import OrderSnapshot
+
+    from bt_api_aliceblue.errors import AliceBlueErrorTranslator
+
+    # 1. Contract Master dict without status/stat is NOT misclassified as an error
+    assert AliceBlueErrorTranslator.translate(load_golden("contract_master_nse.json")) is None
+
+    # 2. Outer status="Ok" + inner result[0] EC912 -> DEFINITE_REJECT (never EXECUTION_UNKNOWN!)
+    nested_err_payload = {
+        "status": "Ok",
+        "message": "Success",
+        "result": [
+            {"status": "Not_ok", "errorCode": "EC912", "emsg": "Failed to place the order."}
+        ],
+    }
+    nested_feed = AliceBlueRequestDataStock(
+        environment="sandbox",
+        custom_rest_url=SANDBOX_TEST_BASE_URL,
+        user_id=DEMO_USER_ID,
+        user_session=DEMO_USER_SESSION,
+        transport=build_aliceblue_mock_transport(
+            overrides={"/open-api/od/v1/orders/placeorder": nested_err_payload}
+        ),
+    )
+    nested_writer = AliceBlueDirectWriteProvider(nested_feed)
+    req = OrderRequest(
+        symbol="NSE:22",
+        side=OrderSide.BUY,
+        order_type=OrderType.LIMIT,
+        quantity=Decimal("10"),
+        quantity_unit="shares",
+        price=Decimal("1350.00"),
+    )
+    try:
+        g_nested = _issue_grant(nested_writer, intent_id="i-nest", client_order_id="c-nest")
+        out_nested = nested_writer.send_single_write(g_nested, "place_order", req)
+        assert out_nested.status == WriteStatus.DEFINITE_REJECT
+        assert out_nested.error_code == "EC912"
+    finally:
+        nested_feed.disconnect()
+
+    # 3. Post-wire non-JSON HTML 403/429 proxy failure -> EXECUTION_UNKNOWN (prevents duplicate)
+    html_feed = AliceBlueRequestDataStock(
+        environment="sandbox",
+        custom_rest_url=SANDBOX_TEST_BASE_URL,
+        user_id=DEMO_USER_ID,
+        user_session=DEMO_USER_SESSION,
+        transport=build_aliceblue_mock_transport(
+            overrides={
+                "/open-api/od/v1/orders/placeorder": lambda _r: httpx.Response(
+                    403, text="<html>WAF upstream timeout</html>"
+                )
+            }
+        ),
+    )
+    html_writer = AliceBlueDirectWriteProvider(html_feed)
+    try:
+        g_html = _issue_grant(html_writer, intent_id="i-html", client_order_id="c-html")
+        out_html = html_writer.send_single_write(g_html, "place_order", req)
+        assert out_html.status == WriteStatus.EXECUTION_UNKNOWN
+        assert out_html.execution_unknown is True
+    finally:
+        html_feed.disconnect()
+
+    # 4. Bounded _order_id_by_tag eviction + terminal / below-filled / conflicting-ID guards
+    recorded: list[httpx.Request] = []
+    guard_feed = AliceBlueRequestDataStock(
+        environment="sandbox",
+        custom_rest_url=SANDBOX_TEST_BASE_URL,
+        user_id=DEMO_USER_ID,
+        user_session=DEMO_USER_SESSION,
+        transport=build_aliceblue_mock_transport(recorded_requests=recorded),
+    )
+    guard_writer = AliceBlueDirectWriteProvider(guard_feed, max_tracked_orders=16)
+    try:
+        for idx in range(25):
+            oid = f"OID-{idx:04d}"
+            coid = f"coid-{idx:04d}"
+            snap = OrderSnapshot(
+                route="ALICEBLUE___STK",
+                account_id=DEMO_USER_ID,
+                symbol="NSE:22",
+                order_id=oid,
+                client_order_id=coid,
+                side=OrderSide.BUY,
+                order_type=OrderType.LIMIT,
+                status=OrderLifecycleStatus.CANCELED,
+                quantity=Decimal("10"),
+                filled_quantity=Decimal("0"),
+                quantity_unit="shares",
+                price=Decimal("1350"),
+                venue_extensions={"order_tag": coid},
+            )
+            guard_writer.reconcile_order_snapshot(snap)
+        assert len(guard_writer._order_id_by_tag) <= 16
+
+        partial_snap = OrderSnapshot(
+            route="ALICEBLUE___STK",
+            account_id=DEMO_USER_ID,
+            symbol="NSE:22",
+            order_id="OID-PART-1",
+            client_order_id="coid-part-1",
+            side=OrderSide.BUY,
+            order_type=OrderType.LIMIT,
+            status=OrderLifecycleStatus.PARTIALLY_FILLED,
+            quantity=Decimal("10"),
+            filled_quantity=Decimal("8"),
+            quantity_unit="shares",
+            price=Decimal("1350"),
+            venue_extensions={"order_tag": "coid-part-1"},
+        )
+        guard_writer.reconcile_order_snapshot(partial_snap)
+
+        g_below = _issue_grant(guard_writer, intent_id="i-bel", client_order_id="c-bel")
+        out_below = guard_writer.send_single_write(
+            g_below,
+            "amend_order",
+            AmendOrderRequest(
+                symbol="NSE:22",
+                client_order_id="coid-part-1",
+                new_quantity=Decimal("5"),
+                quantity_unit="shares",
+            ),
+        )
+        assert out_below.status == WriteStatus.DEFINITE_REJECT
+        assert out_below.error_code == "AMEND_BELOW_FILLED_QTY"
+        assert len(recorded) == 0
+
+        g_conf = _issue_grant(guard_writer, intent_id="i-conf", client_order_id="c-conf")
+        out_conf = guard_writer.send_single_write(
+            g_conf,
+            "cancel_order",
+            CancelOrderRequest(
+                symbol="NSE:22",
+                order_id="WRONG-OID-999",
+                client_order_id="coid-part-1",
+            ),
+        )
+        assert out_conf.status == WriteStatus.DEFINITE_REJECT
+        assert out_conf.error_code == "ORDER_ID_MISMATCH"
+        assert len(recorded) == 0
+
+        g_term = _issue_grant(guard_writer, intent_id="i-term", client_order_id="c-term")
+        out_term = guard_writer.send_single_write(
+            g_term,
+            "cancel_order",
+            CancelOrderRequest(symbol="NSE:22", client_order_id="coid-0024"),
+        )
+        assert out_term.status == WriteStatus.DEFINITE_REJECT
+        assert out_term.error_code == "EC997"
+        assert len(recorded) == 0
+    finally:
+        guard_feed.disconnect()

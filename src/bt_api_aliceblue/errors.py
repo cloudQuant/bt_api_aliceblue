@@ -376,6 +376,28 @@ def redact_aliceblue_sensitive_data(text: str, binding: CredentialBinding | None
     return scrubbed
 
 
+def _is_nested_row_failure(row: Mapping[str, Any]) -> bool:
+    """Return True if an inner `result[0]` item carries an error status or `ECxxx` code."""
+    inner_code = str(
+        row.get("errorCode")
+        or row.get("errorcode")
+        or row.get("error_code")
+        or row.get("code")
+        or ""
+    ).strip()
+    if inner_code and inner_code.upper() not in {"", "0", "200", "OK"}:
+        return True
+    if "status" in row and row.get("status") is not None:
+        inner_st = str(row.get("status") or "").strip().upper()
+        if inner_st in {"NOT_OK", "ERROR", "FAIL", "FAILED", "FAILURE"}:
+            return True
+    if "stat" in row and row.get("stat") is not None:
+        inner_stat = str(row.get("stat") or "").strip().upper()
+        if inner_stat in {"NOT_OK", "ERROR", "FAIL", "FAILED"}:
+            return True
+    return False
+
+
 def is_aliceblue_payload_success(payload: Any) -> bool:
     """Return True iff `payload` is a successful Aliceblue OD V1 or `stat: Ok` JSON envelope."""
     if not isinstance(payload, Mapping):
@@ -384,6 +406,15 @@ def is_aliceblue_payload_success(payload: Any) -> bool:
         payload.get("errorCode") or payload.get("errorcode") or payload.get("code") or ""
     ).strip()
     if raw_err_code and raw_err_code.upper() not in {"", "0", "200", "OK"}:
+        return False
+
+    res = payload.get("result")
+    if (
+        isinstance(res, list)
+        and res
+        and isinstance(res[0], Mapping)
+        and _is_nested_row_failure(res[0])
+    ):
         return False
 
     if "status" in payload and payload.get("status") is not None:
@@ -500,6 +531,15 @@ class AliceBlueErrorTranslator(DeclarativeErrorTranslator):
             return None
 
         raw_code, msg = extract_aliceblue_code_and_message(raw_error)
+        if (
+            not raw_code
+            and not msg
+            and "http_status" not in raw_error
+            and "status" not in raw_error
+            and "stat" not in raw_error
+            and any(isinstance(v, list) and str(k).isupper() for k, v in raw_error.items())
+        ):
+            return None
 
         if raw_code and raw_code in cls.ERROR_MAP:
             unified_code, default_msg = cls.ERROR_MAP[raw_code]
@@ -610,6 +650,7 @@ def extract_aliceblue_error_from_exception(
     exc: RequestFailedError,
     *,
     binding: CredentialBinding | None = None,
+    wire_entered: bool = False,
 ) -> AliceBlueClassifiedError | None:
     """Parse JSON body embedded in `RequestFailedError` when Aliceblue returns HTTP 4xx/5xx."""
     raw_text = str(exc).strip()
@@ -624,7 +665,7 @@ def extract_aliceblue_error_from_exception(
             if classified is not None:
                 return classified
     sc = getattr(exc, "status_code", None)
-    if sc in {401, 403}:
+    if not wire_entered and sc in {401, 403}:
         return AliceBlueClassifiedError(
             code=f"HTTP_{sc}",
             message=redact_aliceblue_sensitive_data(raw_text, binding),

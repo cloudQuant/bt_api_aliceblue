@@ -91,6 +91,14 @@ _ACTIVE_STATUSES: frozenset[OrderLifecycleStatus] = frozenset(
         OrderLifecycleStatus.PARTIALLY_FILLED,
     }
 )
+_TERMINAL_STATUSES: frozenset[OrderLifecycleStatus] = frozenset(
+    {
+        OrderLifecycleStatus.FILLED,
+        OrderLifecycleStatus.CANCELED,
+        OrderLifecycleStatus.REJECTED,
+        OrderLifecycleStatus.EXPIRED,
+    }
+)
 _ALLOWED_RAW_WRITES: frozenset[str] = frozenset(
     {
         "place_order",
@@ -469,6 +477,28 @@ class AliceBlueDirectWriteProvider:
                 return None
             return found
 
+    def reconcile_order_snapshot(self, snap: OrderSnapshot) -> None:
+        """Synchronize local tracked order snapshot from authoritative read/WS observation."""
+        oid_str = _clean_id(snap.order_id)
+        if oid_str is None:
+            return
+        with self._lock:
+            coid_str = snap.client_order_id or self._coid_by_order_id.get(oid_str) or ""
+            tag_str = str(snap.venue_extensions.get("order_tag") or "")
+            if not tag_str and coid_str:
+                tag_str = derive_aliceblue_order_tag(coid_str)
+            if coid_str:
+                self._record_tracked_order(
+                    oid_str=oid_str,
+                    coid_str=coid_str,
+                    tag_str=tag_str,
+                    snap=snap,
+                    strategy_id=snap.strategy_id or self._strategy_by_order_id.get(oid_str),
+                )
+            elif oid_str in self._last_order_by_id:
+                self._last_order_by_id[oid_str] = snap
+                self._last_order_by_id.move_to_end(oid_str)
+
     def _record_tracked_order(
         self,
         *,
@@ -519,6 +549,12 @@ class AliceBlueDirectWriteProvider:
                     ev_acct = (evicted_snap.account_id, evicted_coid)
                     if self._order_id_by_acct_coid.get(ev_acct) == evicted_oid:
                         self._order_id_by_acct_coid.pop(ev_acct, None)
+                stale_tag_keys = [k for k, v in self._order_id_by_tag.items() if v == evicted_oid]
+                for k in stale_tag_keys:
+                    self._order_id_by_tag.pop(k, None)
+
+            while len(self._order_id_by_tag) > self._max_tracked_orders:
+                self._order_id_by_tag.popitem(last=False)
 
     def _redact(self, msg: object) -> str:
         return redact_aliceblue_sensitive_data(str(msg), self._feed.credential_binding)
@@ -562,6 +598,7 @@ class AliceBlueDirectWriteProvider:
         *,
         grant: WriteAdmissionGrant,
         native_id: NativeOrderIdentity,
+        wire_entered: bool = True,
     ) -> WriteOutcome:
         if isinstance(exc, WriteAdmissionDeniedError):
             raise exc
@@ -571,15 +608,22 @@ class AliceBlueDirectWriteProvider:
             return self._reject(grant, native_id, "ALICEBLUE_10_OPS_RATE_LIMIT", exc)
         if isinstance(exc, RequestFailedError):
             extracted = extract_aliceblue_error_from_exception(
-                exc, binding=self._feed.credential_binding
+                exc,
+                binding=self._feed.credential_binding,
+                wire_entered=wire_entered,
             )
             if extracted is not None:
                 if extracted.execution_unknown:
                     return self._unknown(grant, native_id, extracted.code, extracted.message)
                 return self._reject(grant, native_id, extracted.code, extracted.message)
             sc = getattr(exc, "status_code", None)
-            if sc is not None and (int(sc) >= 500 or int(sc) == 408):
-                return self._unknown(grant, native_id, f"HTTP_{sc}", exc)
+            if wire_entered:
+                return self._unknown(
+                    grant,
+                    native_id,
+                    f"HTTP_{sc}" if sc else "EXECUTION_UNKNOWN",
+                    exc,
+                )
             return self._reject(
                 grant,
                 native_id,
@@ -823,13 +867,19 @@ class AliceBlueDirectWriteProvider:
             except (WriteAdmissionDeniedError, CapabilityNotSupportedError):
                 raise
             except AmbiguousWriteError as amb_exc:
-                return self._classify_exception(amb_exc, grant=grant, native_id=native_id)
+                return self._classify_exception(
+                    amb_exc, grant=grant, native_id=native_id, wire_entered=True
+                )
             except (TypeError, ValueError, ContractError) as val_exc:
                 if wire_state.entered:
-                    return self._classify_exception(val_exc, grant=grant, native_id=native_id)
+                    return self._classify_exception(
+                        val_exc, grant=grant, native_id=native_id, wire_entered=True
+                    )
                 return self._reject(grant, native_id, "EC912", val_exc)
             except Exception as exc:
-                return self._classify_exception(exc, grant=grant, native_id=native_id)
+                return self._classify_exception(
+                    exc, grant=grant, native_id=native_id, wire_entered=wire_state.entered
+                )
 
         payload, err_out = self._classify_payload(resp, grant=grant, native_id=native_id)
         if err_out is not None or payload is None:
@@ -890,11 +940,20 @@ class AliceBlueDirectWriteProvider:
         native_id: NativeOrderIdentity,
         request: AmendOrderRequest,
     ) -> WriteOutcome:
-        target_oid = _clean_id(request.order_id) or (
+        explicit_oid = _clean_id(request.order_id)
+        mapped_oid = (
             self.lookup_venue_order_id(request.client_order_id, account_id=native_id.account_id)
             if request.client_order_id
             else None
         )
+        if explicit_oid is not None and mapped_oid is not None and explicit_oid != mapped_oid:
+            return self._reject(
+                grant,
+                native_id,
+                "ORDER_ID_MISMATCH",
+                f"order_id {explicit_oid!r} != tracked client_order_id ({mapped_oid!r})",
+            )
+        target_oid = explicit_oid or mapped_oid
         if target_oid is None:
             return self._reject(
                 grant,
@@ -913,6 +972,21 @@ class AliceBlueDirectWriteProvider:
             client_order_id=request.client_order_id,
             account_id=native_id.account_id,
         )
+        if prior is not None:
+            if prior.symbol != canon_sym:
+                return self._reject(
+                    grant,
+                    native_id,
+                    "ORDER_SYMBOL_MISMATCH",
+                    f"Amend symbol {canon_sym!r} != tracked order symbol {prior.symbol!r}",
+                )
+            if prior.status in _TERMINAL_STATUSES:
+                return self._reject(
+                    grant,
+                    native_id,
+                    "EC993",
+                    f"Order {target_oid} is already {prior.status.value} and cannot be modified",
+                )
         ext = request.venue_extensions
 
         remote_row: Mapping[str, Any] = {}
@@ -970,6 +1044,20 @@ class AliceBlueDirectWriteProvider:
                 )
             units_qty = int(eff_qty)
 
+        if prior is not None and prior.filled_quantity > Decimal("0"):
+            prior_filled_units = (
+                prior.filled_quantity * lot_size
+                if prior.quantity_unit == "lots"
+                else prior.filled_quantity
+            )
+            if Decimal(units_qty) < prior_filled_units:
+                return self._reject(
+                    grant,
+                    native_id,
+                    "AMEND_BELOW_FILLED_QTY",
+                    f"Amended quantity {units_qty} < already filled {prior_filled_units}",
+                )
+
         px_err = self._validate_price_against_spec(eff_price, None, spec)
         if px_err is not None:
             return self._reject(grant, native_id, px_err[0], px_err[1])
@@ -1023,13 +1111,19 @@ class AliceBlueDirectWriteProvider:
             except (WriteAdmissionDeniedError, CapabilityNotSupportedError):
                 raise
             except AmbiguousWriteError as amb_exc:
-                return self._classify_exception(amb_exc, grant=grant, native_id=native_id)
+                return self._classify_exception(
+                    amb_exc, grant=grant, native_id=native_id, wire_entered=True
+                )
             except (TypeError, ValueError, ContractError) as val_exc:
                 if wire_state.entered:
-                    return self._classify_exception(val_exc, grant=grant, native_id=native_id)
+                    return self._classify_exception(
+                        val_exc, grant=grant, native_id=native_id, wire_entered=True
+                    )
                 return self._reject(grant, native_id, "EC992", val_exc)
             except Exception as exc:
-                return self._classify_exception(exc, grant=grant, native_id=native_id)
+                return self._classify_exception(
+                    exc, grant=grant, native_id=native_id, wire_entered=wire_state.entered
+                )
 
         payload, err_out = self._classify_payload(resp, grant=grant, native_id=native_id)
         if err_out is not None or payload is None:
@@ -1089,11 +1183,20 @@ class AliceBlueDirectWriteProvider:
         native_id: NativeOrderIdentity,
         request: CancelOrderRequest,
     ) -> WriteOutcome:
-        target_oid = _clean_id(request.order_id) or (
+        explicit_oid = _clean_id(request.order_id)
+        mapped_oid = (
             self.lookup_venue_order_id(request.client_order_id, account_id=native_id.account_id)
             if request.client_order_id
             else None
         )
+        if explicit_oid is not None and mapped_oid is not None and explicit_oid != mapped_oid:
+            return self._reject(
+                grant,
+                native_id,
+                "ORDER_ID_MISMATCH",
+                f"order_id {explicit_oid!r} != tracked client_order_id ({mapped_oid!r})",
+            )
+        target_oid = explicit_oid or mapped_oid
         if target_oid is None:
             return self._reject(
                 grant,
@@ -1107,17 +1210,25 @@ class AliceBlueDirectWriteProvider:
             client_order_id=request.client_order_id,
             account_id=native_id.account_id,
         )
-        if prior is not None and request.symbol and request.symbol.strip():
-            try:
-                cancel_canon = self._codec.to_canonical_symbol(request.symbol)
-            except ContractError as exc:
-                return self._reject(grant, native_id, "EC980", exc)
-            if cancel_canon != prior.symbol:
+        if prior is not None:
+            if request.symbol and request.symbol.strip():
+                try:
+                    cancel_canon = self._codec.to_canonical_symbol(request.symbol)
+                except ContractError as exc:
+                    return self._reject(grant, native_id, "EC980", exc)
+                if cancel_canon != prior.symbol:
+                    return self._reject(
+                        grant,
+                        native_id,
+                        "ORDER_SYMBOL_MISMATCH",
+                        f"Cancel symbol {cancel_canon!r} != tracked order symbol {prior.symbol!r}",
+                    )
+            if prior.status in _TERMINAL_STATUSES:
                 return self._reject(
                     grant,
                     native_id,
-                    "ORDER_SYMBOL_MISMATCH",
-                    f"Cancel symbol {cancel_canon!r} != tracked order symbol {prior.symbol!r}",
+                    "EC997",
+                    f"Order {target_oid} is already {prior.status.value} and cannot be canceled",
                 )
 
         with self._feed.track_wire_entry() as wire_state:
@@ -1126,13 +1237,19 @@ class AliceBlueDirectWriteProvider:
             except (WriteAdmissionDeniedError, CapabilityNotSupportedError):
                 raise
             except AmbiguousWriteError as amb_exc:
-                return self._classify_exception(amb_exc, grant=grant, native_id=native_id)
+                return self._classify_exception(
+                    amb_exc, grant=grant, native_id=native_id, wire_entered=True
+                )
             except (TypeError, ValueError, ContractError) as val_exc:
                 if wire_state.entered:
-                    return self._classify_exception(val_exc, grant=grant, native_id=native_id)
+                    return self._classify_exception(
+                        val_exc, grant=grant, native_id=native_id, wire_entered=True
+                    )
                 return self._reject(grant, native_id, "EC997", val_exc)
             except Exception as exc:
-                return self._classify_exception(exc, grant=grant, native_id=native_id)
+                return self._classify_exception(
+                    exc, grant=grant, native_id=native_id, wire_entered=wire_state.entered
+                )
 
         payload, err_out = self._classify_payload(resp, grant=grant, native_id=native_id)
         if err_out is not None or payload is None:
@@ -1235,17 +1352,23 @@ class AliceBlueDirectWriteProvider:
             except (WriteAdmissionDeniedError, CapabilityNotSupportedError):
                 raise
             except AmbiguousWriteError as amb_exc:
-                return self._classify_exception(amb_exc, grant=grant, native_id=native_id)
+                return self._classify_exception(
+                    amb_exc, grant=grant, native_id=native_id, wire_entered=True
+                )
             except (json.JSONDecodeError, UnicodeError) as dec_exc:
                 if wire_state.entered:
                     return self._unknown(grant, native_id, "MALFORMED_WRITE_RESPONSE", dec_exc)
                 return self._reject(grant, native_id, "INVALID_RAW_WRITE_REQUEST", dec_exc)
             except (TypeError, ValueError, ContractError) as val_exc:
                 if wire_state.entered:
-                    return self._classify_exception(val_exc, grant=grant, native_id=native_id)
+                    return self._classify_exception(
+                        val_exc, grant=grant, native_id=native_id, wire_entered=True
+                    )
                 return self._reject(grant, native_id, "INVALID_RAW_WRITE_REQUEST", val_exc)
             except Exception as exc:
-                return self._classify_exception(exc, grant=grant, native_id=native_id)
+                return self._classify_exception(
+                    exc, grant=grant, native_id=native_id, wire_entered=wire_state.entered
+                )
 
         payload, err_out = self._classify_payload(resp, grant=grant, native_id=native_id)
         if err_out is not None or payload is None:
