@@ -6,10 +6,11 @@ with `bt_api_base.adapter.transport.HttpEngine` & `AsyncHttpEngine`:
   `AmbiguousWriteError` on post-connect timeouts or HTTP 5xx).
 - Enforces official Aliceblue 4-tier sliding-window rate limits
   (`https://v2api.aliceblueonline.com/Rates%20Limits/`):
-  - Order API (`/open-api/od/v1/orders/*`): 10 req/s
+  - Order API (`/open-api/od/v1/orders/*`): 10 req/s & 300 req/min
   - Quote API (`/open-api/od/ChartAPIService/chart/get/multi/ohlc`): 5 req/s
-  - Data API (`/open-api/od/ChartAPIService/api/chart/history`, `/obrest/optionChain/*`): 20 req/s
-  - Non-Trading APIs: 30 req/s
+  - Data API (`/open-api/od/ChartAPIService/api/chart/history`, `/obrest/optionChain/*`):
+    20 req/s & 300 req/min
+  - Non-Trading APIs: 30 req/s (scoped strictly to non-order/non-quote/non-data paths)
 - Strictly separates `live` (`https://a3.aliceblueonline.com`), `sandbox` (explicit non-live UAT
   host), and `paper` (isolated non-routable local sentinel `https://paper-aliceblue.example`).
 - Implements official SSO checksum session exchange (`POST /open-api/od/v1/vendor/getUserDetails`)
@@ -18,9 +19,13 @@ with `bt_api_base.adapter.transport.HttpEngine` & `AsyncHttpEngine`:
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
+import fnmatch
 import json
+import math
 import os
+import queue
 import threading
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
@@ -39,7 +44,7 @@ from bt_api_base.adapter.transport import (
 )
 from bt_api_base.containers.requestdatas.request_data import RequestData
 from bt_api_base.contracts.errors import CapabilityNotSupportedError, ContractError
-from bt_api_base.error import UnifiedError
+from bt_api_base.error import UnifiedError, UnifiedRateLimitError
 from bt_api_base.exceptions import RequestFailedError
 from bt_api_base.feeds.capability import Capability
 from bt_api_base.feeds.feed import Feed
@@ -65,9 +70,25 @@ from bt_api_aliceblue.environment import (
 )
 from bt_api_aliceblue.errors import AliceBlueErrorTranslator, is_aliceblue_payload_success
 from bt_api_aliceblue.exchange_data import AliceBlueExchangeDataStock
+from bt_api_aliceblue.symbol_codec import normalize_aliceblue_exchange
+
+MAX_CONTRACT_MASTER_CSV_BYTES: int = 32 * 1024 * 1024  # 32 MiB upper bound against payload DoS
+
+_ORDER_PATH_PATTERNS: tuple[str, ...] = ("/open-api/od/v1/orders/*",)
+_QUOTE_PATH_PATTERNS: tuple[str, ...] = ("/open-api/od/ChartAPIService/chart/get/multi/ohlc",)
+_DATA_PATH_PATTERNS: tuple[str, ...] = (
+    "/open-api/od/ChartAPIService/api/*",
+    "/obrest/optionChain/*",
+)
+_TRADING_AND_DATA_PATTERNS: tuple[str, ...] = (
+    *_ORDER_PATH_PATTERNS,
+    *_QUOTE_PATH_PATTERNS,
+    *_DATA_PATH_PATTERNS,
+)
 
 __all__ = [
     "AliceBlueRequestData",
+    "MAX_CONTRACT_MASTER_CSV_BYTES",
     "WireEntryTracker",
     "build_default_aliceblue_rate_limiter",
 ]
@@ -78,6 +99,58 @@ class WireEntryTracker:
     """Tracks whether execution entered the HTTP wire call during a single-attempt write."""
 
     entered: bool = False
+
+
+class _MultiPatternRateLimitRule(RateLimitRule):
+    """Endpoint rate-limit rule sharing a single sliding-window bucket across path globs."""
+
+    patterns: tuple[str, ...] = ()
+    exclude_patterns: tuple[str, ...] = ()
+
+    def __init__(
+        self,
+        *,
+        name: str,
+        limit: int,
+        interval: int,
+        patterns: tuple[str, ...] = (),
+        exclude_patterns: tuple[str, ...] = (),
+    ) -> None:
+        super().__init__(
+            name=name,
+            type=RateLimitType.SLIDING_WINDOW,
+            interval=interval,
+            limit=limit,
+            scope=RateLimitScope.ENDPOINT,
+            endpoint=patterns[0] if patterns else "*",
+        )
+        self.patterns = patterns
+        self.exclude_patterns = exclude_patterns
+
+    def match(self, method: str, path: str) -> bool:
+        del method
+        if any(fnmatch.fnmatch(path, pat) for pat in self.exclude_patterns):
+            return False
+        if not self.patterns:
+            return True
+        return any(fnmatch.fnmatch(path, pat) for pat in self.patterns)
+
+
+def _validate_timeout_sec(raw: Any, *, field_name: str = "timeout_sec") -> float:
+    if isinstance(raw, bool) or not isinstance(raw, int | float):
+        raise ContractError(f"[ALICEBLUE] {field_name} must be a positive number, got {raw!r}")
+    val = float(raw)
+    if not math.isfinite(val) or val <= 0.0:
+        raise ContractError(f"[ALICEBLUE] {field_name} must be finite and > 0 seconds, got {raw!r}")
+    return val
+
+
+def _validate_max_read_retries(raw: Any, *, field_name: str = "max_read_retries") -> int:
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        raise ContractError(f"[ALICEBLUE] {field_name} must be a non-negative integer, got {raw!r}")
+    if raw < 0:
+        raise ContractError(f"[ALICEBLUE] {field_name} must be >= 0, got {raw!r}")
+    return raw
 
 
 def _json_default(obj: object) -> Any:
@@ -105,44 +178,41 @@ def build_default_aliceblue_rate_limiter() -> RateLimiter:
     """Build official Aliceblue 4-tier rate limiter (`https://v2api.aliceblueonline.com/Rates%20Limits/`)."""
     return RateLimiter(
         [
-            RateLimitRule(
+            _MultiPatternRateLimitRule(
                 name="aliceblue_order_10_rps",
-                type=RateLimitType.SLIDING_WINDOW,
                 limit=10,
                 interval=1,
-                scope=RateLimitScope.ENDPOINT,
-                endpoint="/open-api/od/v1/orders/*",
+                patterns=_ORDER_PATH_PATTERNS,
             ),
-            RateLimitRule(
+            _MultiPatternRateLimitRule(
+                name="aliceblue_order_300_rpm",
+                limit=300,
+                interval=60,
+                patterns=_ORDER_PATH_PATTERNS,
+            ),
+            _MultiPatternRateLimitRule(
                 name="aliceblue_quote_5_rps",
-                type=RateLimitType.SLIDING_WINDOW,
                 limit=5,
                 interval=1,
-                scope=RateLimitScope.ENDPOINT,
-                endpoint="/open-api/od/ChartAPIService/chart/get/multi/ohlc",
+                patterns=_QUOTE_PATH_PATTERNS,
             ),
-            RateLimitRule(
-                name="aliceblue_chart_data_20_rps",
-                type=RateLimitType.SLIDING_WINDOW,
+            _MultiPatternRateLimitRule(
+                name="aliceblue_data_20_rps",
                 limit=20,
                 interval=1,
-                scope=RateLimitScope.ENDPOINT,
-                endpoint="/open-api/od/ChartAPIService/api/*",
+                patterns=_DATA_PATH_PATTERNS,
             ),
-            RateLimitRule(
-                name="aliceblue_option_data_20_rps",
-                type=RateLimitType.SLIDING_WINDOW,
-                limit=20,
-                interval=1,
-                scope=RateLimitScope.ENDPOINT,
-                endpoint="/obrest/optionChain/*",
+            _MultiPatternRateLimitRule(
+                name="aliceblue_data_300_rpm",
+                limit=300,
+                interval=60,
+                patterns=_DATA_PATH_PATTERNS,
             ),
-            RateLimitRule(
+            _MultiPatternRateLimitRule(
                 name="aliceblue_non_trading_30_rps",
-                type=RateLimitType.SLIDING_WINDOW,
                 limit=30,
                 interval=1,
-                scope=RateLimitScope.GLOBAL,
+                exclude_patterns=_TRADING_AND_DATA_PATTERNS,
             ),
         ]
     )
@@ -184,8 +254,10 @@ class AliceBlueRequestData(Feed, RestFeedMixin):
             "async_transport", None
         )
         rate_limiter: RateLimiter | None = working_kwargs.pop("rate_limiter", None)
-        timeout_sec = float(working_kwargs.pop("timeout_sec", working_kwargs.get("timeout", 10.0)))
-        max_read_retries = int(working_kwargs.pop("max_read_retries", 2))
+        raw_timeout = working_kwargs.pop("timeout_sec", working_kwargs.get("timeout", 10.0))
+        raw_retries = working_kwargs.pop("max_read_retries", 2)
+        timeout_sec = _validate_timeout_sec(raw_timeout, field_name="timeout_sec")
+        max_read_retries = _validate_max_read_retries(raw_retries, field_name="max_read_retries")
 
         resolved_env = parse_aliceblue_environment(
             str(raw_env) if raw_env is not None else None,
@@ -196,6 +268,9 @@ class AliceBlueRequestData(Feed, RestFeedMixin):
         binding = extract_aliceblue_credentials(working_kwargs)
 
         working_kwargs.setdefault("exchange_name", "ALICEBLUE")
+        working_kwargs.setdefault("timeout", timeout_sec)
+        # Zero-thread transport: avoid spawning legacy AsyncBase background loop thread
+        working_kwargs.setdefault("start_background_loop", False)
         super().__init__(data_queue, **working_kwargs)
         # Immediately release base Feed's unused legacy HttpClient pool to prevent socket leaks
         self._http_client.close()
@@ -227,8 +302,12 @@ class AliceBlueRequestData(Feed, RestFeedMixin):
             self._rate_limiter = (
                 rate_limiter if rate_limiter is not None else build_default_aliceblue_rate_limiter()
             )
+            self._timeout_sec = timeout_sec
+            self._max_read_retries = max_read_retries
             self._sync_transport = sync_transport
             self._async_transport = async_transport
+            self._sync_override_lock = threading.Lock()
+            self._async_engine_lock = threading.Lock()
             self.http_engine = HttpEngine(
                 venue="ALICEBLUE",
                 base_url=self._profile.rest_base_url,
@@ -247,15 +326,7 @@ class AliceBlueRequestData(Feed, RestFeedMixin):
                 binding=self._credential_binding,
                 transport=sync_transport,
             )
-            self.async_http_engine = AsyncHttpEngine(
-                venue="ALICEBLUE",
-                base_url=self._profile.rest_base_url,
-                timeout_sec=timeout_sec,
-                max_read_retries=max_read_retries,
-                rate_limiter=self._rate_limiter,
-                binding=self._credential_binding,
-                transport=async_transport,
-            )
+            self._async_http_engine: AsyncHttpEngine | None = None
             self._wire_local = threading.local()
             self._is_closed = False
             self._connected = True
@@ -265,6 +336,7 @@ class AliceBlueRequestData(Feed, RestFeedMixin):
                     self.http_engine.close()
                 if hasattr(self, "contract_master_engine"):
                     self.contract_master_engine.close()
+                super().disconnect()
             raise
 
     @staticmethod
@@ -287,6 +359,25 @@ class AliceBlueRequestData(Feed, RestFeedMixin):
         for slot, env_name in env_mapping.items():
             if slot not in target and os.environ.get(env_name, "").strip():
                 target[slot] = os.environ[env_name].strip()
+
+    @property
+    def async_http_engine(self) -> AsyncHttpEngine:
+        if self._is_closed:
+            raise ContractError("[ALICEBLUE] AliceBlueRequestData is already closed")
+        with self._async_engine_lock:
+            if self._is_closed:
+                raise ContractError("[ALICEBLUE] AliceBlueRequestData is already closed")
+            if self._async_http_engine is None:
+                self._async_http_engine = AsyncHttpEngine(
+                    venue="ALICEBLUE",
+                    base_url=self._profile.rest_base_url,
+                    timeout_sec=self._timeout_sec,
+                    max_read_retries=self._max_read_retries,
+                    rate_limiter=self._rate_limiter,
+                    binding=self._credential_binding,
+                    transport=self._async_transport,
+                )
+            return self._async_http_engine
 
     @property
     def credential_binding(self) -> CredentialBinding:
@@ -335,6 +426,18 @@ class AliceBlueRequestData(Feed, RestFeedMixin):
         self._is_closed = True
         self.http_engine.close()
         self.contract_master_engine.close()
+        with self._async_engine_lock:
+            async_engine = self._async_http_engine
+            self._async_http_engine = None
+        if async_engine is not None:
+            running_loop: asyncio.AbstractEventLoop | None = None
+            with contextlib.suppress(RuntimeError):
+                running_loop = asyncio.get_running_loop()
+            if running_loop is not None and running_loop.is_running():
+                running_loop.create_task(async_engine.aclose())
+            else:
+                with contextlib.suppress(Exception):
+                    asyncio.run(async_engine.aclose())
         super().disconnect()
 
     async def aclose(self) -> None:
@@ -342,7 +445,43 @@ class AliceBlueRequestData(Feed, RestFeedMixin):
         self._is_closed = True
         self.http_engine.close()
         self.contract_master_engine.close()
-        await self.async_http_engine.aclose()
+        with self._async_engine_lock:
+            async_engine = self._async_http_engine
+            self._async_http_engine = None
+        if async_engine is not None:
+            await async_engine.aclose()
+        super().disconnect()
+
+    def push_data_to_queue(self, data: Any) -> bool:
+        """Push `data` to `self.data_queue` without blocking when bounded queues are full."""
+        q = self.data_queue
+        if q is None:
+            return False
+        put_nowait = getattr(q, "put_nowait", None)
+        get_nowait = getattr(q, "get_nowait", None)
+        if callable(put_nowait):
+            try:
+                put_nowait(data)
+                return True
+            except (queue.Full, asyncio.QueueFull):
+                if callable(get_nowait):
+                    with contextlib.suppress(queue.Empty, asyncio.QueueEmpty):
+                        get_nowait()
+                    with contextlib.suppress(queue.Full, asyncio.QueueFull):
+                        put_nowait(data)
+                        return True
+                return False
+        put_fn = getattr(q, "put", None)
+        if callable(put_fn):
+            try:
+                put_fn(data, block=False)
+                return True
+            except TypeError:
+                put_fn(data)
+                return True
+            except queue.Full:
+                return False
+        return False
 
     def get_environment_info(self) -> dict[str, Any]:
         return {
@@ -384,6 +523,29 @@ class AliceBlueRequestData(Feed, RestFeedMixin):
             user_agent=self._user_agent,
         )
 
+    def _validate_call_budget(
+        self,
+        *,
+        operation_kind: OperationKind,
+        timeout_sec: float | None,
+        max_retries: int | None,
+    ) -> tuple[float | None, int | None]:
+        eff_timeout = (
+            _validate_timeout_sec(timeout_sec, field_name="timeout_sec")
+            if timeout_sec is not None
+            else None
+        )
+        eff_retries = (
+            _validate_max_read_retries(max_retries, field_name="max_retries")
+            if max_retries is not None
+            else None
+        )
+        if operation_kind == "write" and eff_retries is not None and eff_retries > 0:
+            raise ContractError(
+                "[ALICEBLUE] Single-attempt write invariant forbids max_retries > 0 on writes"
+            )
+        return eff_timeout, eff_retries
+
     def request(
         self,
         endpoint_key_or_path: str,
@@ -396,11 +558,18 @@ class AliceBlueRequestData(Feed, RestFeedMixin):
         include_authorization: bool = True,
         client_order_id: str | None = None,
         use_contract_master_host: bool = False,
+        timeout_sec: float | None = None,
+        max_retries: int | None = None,
         normalize_func: Callable[[Any, dict[str, Any]], Any] | None = None,
     ) -> RequestData:
         """Execute a synchronous Aliceblue HTTP JSON call via `HttpEngine`."""
         if self._is_closed:
             raise ContractError("[ALICEBLUE] AliceBlueRequestData is already closed")
+        eff_timeout, eff_retries = self._validate_call_budget(
+            operation_kind=operation_kind,
+            timeout_sec=timeout_sec,
+            max_retries=max_retries,
+        )
         if endpoint_key_or_path in self._params.rest_paths:
             resolved_method = method or self._params.get_rest_method(endpoint_key_or_path)
             resolved_path = normalize_aliceblue_request_path(
@@ -421,13 +590,34 @@ class AliceBlueRequestData(Feed, RestFeedMixin):
         )
         engine = self.contract_master_engine if use_contract_master_host else self.http_engine
         self._mark_wire_entered()
-        raw_resp = engine.request(
-            spec,
-            params=params,
-            body=encoded_body,
-            headers=headers,
-            client_order_id=client_order_id,
-        )
+        if eff_timeout is None and eff_retries is None:
+            raw_resp = engine.request(
+                spec,
+                params=params,
+                body=encoded_body,
+                headers=headers,
+                client_order_id=client_order_id,
+            )
+        else:
+            with self._sync_override_lock:
+                client = engine._get_client()
+                prev_timeout = client.timeout
+                prev_retries = engine.max_read_retries
+                try:
+                    if eff_timeout is not None:
+                        client.timeout = httpx.Timeout(eff_timeout)
+                    if eff_retries is not None:
+                        engine.max_read_retries = eff_retries
+                    raw_resp = engine.request(
+                        spec,
+                        params=params,
+                        body=encoded_body,
+                        headers=headers,
+                        client_order_id=client_order_id,
+                    )
+                finally:
+                    client.timeout = prev_timeout
+                    engine.max_read_retries = prev_retries
         merged_extra: dict[str, Any] = {
             "exchange_name": self.exchange_name,
             "asset_type": self.asset_type,
@@ -448,11 +638,18 @@ class AliceBlueRequestData(Feed, RestFeedMixin):
         operation_kind: OperationKind = "read",
         include_authorization: bool = True,
         client_order_id: str | None = None,
+        timeout_sec: float | None = None,
+        max_retries: int | None = None,
         normalize_func: Callable[[Any, dict[str, Any]], Any] | None = None,
     ) -> RequestData:
         """Execute an asynchronous Aliceblue HTTP JSON call via `AsyncHttpEngine`."""
         if self._is_closed:
             raise ContractError("[ALICEBLUE] AliceBlueRequestData is already closed")
+        eff_timeout, eff_retries = self._validate_call_budget(
+            operation_kind=operation_kind,
+            timeout_sec=timeout_sec,
+            max_retries=max_retries,
+        )
         if endpoint_key_or_path in self._params.rest_paths:
             resolved_method = method or self._params.get_rest_method(endpoint_key_or_path)
             resolved_path = normalize_aliceblue_request_path(
@@ -471,14 +668,35 @@ class AliceBlueRequestData(Feed, RestFeedMixin):
             encoding="json" if resolved_method.upper() != "GET" else "query",
             signed=False,
         )
+        async_engine = self.async_http_engine
         self._mark_wire_entered()
-        raw_resp = await self.async_http_engine.request(
-            spec,
-            params=params,
-            body=encoded_body,
-            headers=headers,
-            client_order_id=client_order_id,
-        )
+        if eff_timeout is None and eff_retries is None:
+            raw_resp = await async_engine.request(
+                spec,
+                params=params,
+                body=encoded_body,
+                headers=headers,
+                client_order_id=client_order_id,
+            )
+        else:
+            client = async_engine._get_client()
+            prev_timeout = client.timeout
+            prev_retries = async_engine.max_read_retries
+            try:
+                if eff_timeout is not None:
+                    client.timeout = httpx.Timeout(eff_timeout)
+                if eff_retries is not None:
+                    async_engine.max_read_retries = eff_retries
+                raw_resp = await async_engine.request(
+                    spec,
+                    params=params,
+                    body=encoded_body,
+                    headers=headers,
+                    client_order_id=client_order_id,
+                )
+            finally:
+                client.timeout = prev_timeout
+                async_engine.max_read_retries = prev_retries
         merged_extra: dict[str, Any] = {
             "exchange_name": self.exchange_name,
             "asset_type": self.asset_type,
@@ -488,29 +706,62 @@ class AliceBlueRequestData(Feed, RestFeedMixin):
         }
         return RequestData(raw_resp, merged_extra, normalize_func=normalize_func)
 
-    def request_contract_master_csv(self, exchange: str) -> str:
+    def request_contract_master_csv(
+        self,
+        exchange: str,
+        *,
+        timeout_sec: float | None = None,
+    ) -> str:
         """Download Contract Master CSV (`GET /restpy/static/contract_master/<EXCH>.csv`)."""
         if self._is_closed:
             raise ContractError("[ALICEBLUE] AliceBlueRequestData is already closed")
-        clean_exch = validate_no_control_chars(
-            str(exchange or "").strip().upper(), field_name="exchange"
+        eff_timeout = (
+            _validate_timeout_sec(timeout_sec, field_name="timeout_sec")
+            if timeout_sec is not None
+            else self._timeout_sec
         )
+        clean_exch = normalize_aliceblue_exchange(exchange)
         path = normalize_aliceblue_request_path(
             self._params.get_rest_path("get_contract_master_csv", exchange=clean_exch)
         )
+        if self._rate_limiter is not None and not self._rate_limiter.acquire("GET", path):
+            raise UnifiedRateLimitError(
+                venue="ALICEBLUE",
+                message=f"Local RateLimiter rejected GET {path}",
+            )
         headers = {
             "Accept": "text/csv,application/json",
             "User-Agent": self._user_agent,
         }
         client = self.contract_master_engine._get_client()
-        resp = client.get(path, headers=headers)
-        if resp.status_code >= 400:
-            raise RequestFailedError(
-                venue="ALICEBLUE",
-                status_code=resp.status_code,
-                message=f"Contract Master CSV GET {path} failed with HTTP {resp.status_code}",
-            )
-        return resp.text
+        with client.stream("GET", path, headers=headers, timeout=eff_timeout) as resp:
+            if resp.status_code == 429:
+                body_preview = b"".join(resp.iter_bytes()).decode("utf-8", errors="replace")[:512]
+                raise UnifiedRateLimitError(venue="ALICEBLUE", response=body_preview)
+            if resp.status_code >= 400:
+                raise RequestFailedError(
+                    venue="ALICEBLUE",
+                    status_code=resp.status_code,
+                    message=f"Contract Master CSV GET {path} failed with HTTP {resp.status_code}",
+                )
+            content_len_hdr = resp.headers.get("content-length", "").strip()
+            if content_len_hdr.isdigit() and int(content_len_hdr) > MAX_CONTRACT_MASTER_CSV_BYTES:
+                raise ContractError(
+                    f"[ALICEBLUE] Contract Master CSV {path} Content-Length "
+                    f"({content_len_hdr} bytes) exceeds {MAX_CONTRACT_MASTER_CSV_BYTES} byte limit"
+                )
+            chunks: list[bytes] = []
+            total_bytes = 0
+            for chunk in resp.iter_bytes():
+                total_bytes += len(chunk)
+                if total_bytes > MAX_CONTRACT_MASTER_CSV_BYTES:
+                    raise ContractError(
+                        f"[ALICEBLUE] Contract Master CSV {path} exceeded "
+                        f"{MAX_CONTRACT_MASTER_CSV_BYTES} byte streaming safety limit"
+                    )
+                chunks.append(chunk)
+            encoding = resp.encoding or "utf-8"
+        return b"".join(chunks).decode(encoding, errors="replace")
 
     # ------------------------------------------------------------------
     # Official SSO, Session Checksum Exchange & WebSocket Session Lifecycle
@@ -564,7 +815,9 @@ class AliceBlueRequestData(Feed, RestFeedMixin):
         )
         self.http_engine.binding = self._credential_binding
         self.contract_master_engine.binding = self._credential_binding
-        self.async_http_engine.binding = self._credential_binding
+        with self._async_engine_lock:
+            if self._async_http_engine is not None:
+                self._async_http_engine.binding = self._credential_binding
 
     def create_session(
         self,

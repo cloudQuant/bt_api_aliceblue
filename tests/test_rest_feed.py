@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import queue
 
 import httpx
 import pytest
@@ -10,6 +12,10 @@ from bt_api_base.contracts.errors import CapabilityNotSupportedError, ContractEr
 from bt_api_base.error import UnifiedRateLimitError
 
 from bt_api_aliceblue.auth import compute_aliceblue_checksum
+from bt_api_aliceblue.feeds.request_base import (
+    MAX_CONTRACT_MASTER_CSV_BYTES,
+    build_default_aliceblue_rate_limiter,
+)
 from bt_api_aliceblue.feeds.stock import AliceBlueRequestDataStock
 from tests.conftest import (
     DEMO_API_SECRET,
@@ -267,3 +273,123 @@ def test_honest_fail_closed_unsupported_rest_depth_and_cancel_all() -> None:
             )
     finally:
         feed.disconnect()
+
+
+def test_bhs04_transport_lifecycle_csv_cap_nonblocking_queue_and_rate_buckets() -> None:
+    # 1. Invalid timeout_sec / max_read_retries rejected strictly (including bool/NaN/<=0)
+    for bad_timeout in (True, False, 0, -5.0, float("nan"), float("inf"), "10"):
+        with pytest.raises(ContractError):
+            AliceBlueRequestDataStock(
+                environment="paper",
+                timeout_sec=bad_timeout,
+            )
+    for bad_retries in (True, False, -1, 1.5, "2"):
+        with pytest.raises(ContractError):
+            AliceBlueRequestDataStock(
+                environment="paper",
+                max_read_retries=bad_retries,
+            )
+
+    # 2. Lazy AsyncHttpEngine, sync disconnect() closing async client, post-close calls blocked,
+    #    bounded queue non-blocking eviction, and per-call budget override + write retry rejection
+    bounded_q: queue.Queue[str] = queue.Queue(maxsize=2)
+
+    async def _async_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/open-api/od/v1/profile":
+            return httpx.Response(
+                200,
+                json={"status": "Ok", "result": [{"clientId": DEMO_USER_ID}]},
+            )
+        return httpx.Response(500, json={"status": "Not_ok"})
+
+    feed = AliceBlueRequestDataStock(
+        data_queue=bounded_q,
+        environment="sandbox",
+        custom_rest_url=SANDBOX_TEST_BASE_URL,
+        api_key=DEMO_APP_CODE,
+        api_secret=DEMO_API_SECRET,
+        user_id=DEMO_USER_ID,
+        user_session=DEMO_USER_SESSION,
+        transport=build_aliceblue_mock_transport(),
+        async_transport=httpx.MockTransport(_async_handler),
+    )
+    assert feed._async_http_engine is None  # lazy until accessed
+
+    # Bounded queue never deadlocks when full; evicts oldest item
+    assert feed.push_data_to_queue("msg-1") is True
+    assert feed.push_data_to_queue("msg-2") is True
+    assert feed.push_data_to_queue("msg-3") is True
+    assert bounded_q.get_nowait() == "msg-2"
+    assert bounded_q.get_nowait() == "msg-3"
+
+    # Per-call budget overrides work on reads, and max_retries > 0 on writes is rejected
+    prof = feed.request("get_profile", operation_kind="read", timeout_sec=2.5, max_retries=0)
+    assert prof.get_input_data()["status"] == "Ok"
+    with pytest.raises(ContractError, match="Single-attempt write invariant"):
+        feed.request(
+            "cancel_order",
+            body={"brokerOrderId": "1"},
+            operation_kind="write",
+            max_retries=1,
+        )
+
+    async_prof = asyncio.run(
+        feed.async_request("get_profile", operation_kind="read", timeout_sec=3.0, max_retries=1)
+    )
+    assert async_prof.get_input_data()["status"] == "Ok"
+    assert feed._async_http_engine is not None
+
+    # Sync disconnect() closes lazy async client and blocks subsequent sync/async/CSV calls
+    feed.disconnect()
+    with pytest.raises(ContractError, match="already closed"):
+        feed.get_profile()
+    with pytest.raises(ContractError, match="already closed"):
+        _ = feed.async_http_engine
+    with pytest.raises(ContractError, match="already closed"):
+        feed.request_contract_master_csv("NSE")
+
+    # 3. Contract Master CSV exchange whitelist & 32 MiB streaming size cap
+    def _oversized_csv_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/NSE.csv"):
+            return httpx.Response(
+                200,
+                headers={"Content-Length": str(MAX_CONTRACT_MASTER_CSV_BYTES + 1)},
+                content=b"header\n",
+            )
+        if request.url.path.endswith("/MCX.csv"):
+            return httpx.Response(
+                200,
+                content=(b"x" * (1024 * 1024) for _ in range(33)),
+            )
+        return httpx.Response(404)
+
+    csv_feed = AliceBlueRequestDataStock(
+        environment="sandbox",
+        custom_rest_url=SANDBOX_TEST_BASE_URL,
+        custom_contract_master_url=SANDBOX_TEST_BASE_URL,
+        user_session=DEMO_USER_SESSION,
+        transport=httpx.MockTransport(_oversized_csv_handler),
+    )
+    try:
+        with pytest.raises(ContractError, match="Unsupported Aliceblue exchange"):
+            csv_feed.request_contract_master_csv("UNKNOWN_EXCH")
+        with pytest.raises(ContractError, match="Content-Length"):
+            csv_feed.request_contract_master_csv("NSE")
+        with pytest.raises(ContractError, match="streaming safety limit"):
+            csv_feed.request_contract_master_csv("MCX")
+    finally:
+        csv_feed.disconnect()
+
+    # 4. Official 4-tier rate limiter isolates Non-Trading (30/s) from Data (20/s) & Orders (10/s)
+    limiter = build_default_aliceblue_rate_limiter()
+    for _ in range(20):
+        assert limiter.acquire("POST", "/open-api/od/ChartAPIService/api/chart/history") is True
+    # Shared Data bucket blocks 21st chart/optionChain request within 1s
+    assert limiter.acquire("POST", "/obrest/optionChain/getOptionChain") is False
+    # Non-Trading bucket remains completely unthrottled by Data calls (full 30/s available!)
+    for _ in range(30):
+        assert limiter.acquire("GET", "/open-api/od/v1/limits") is True
+    assert limiter.acquire("GET", "/open-api/od/v1/profile") is False
+    status = limiter.get_status()
+    assert status["aliceblue_order_300_rpm"]["limit"] == 300
+    assert status["aliceblue_data_300_rpm"]["limit"] == 300
