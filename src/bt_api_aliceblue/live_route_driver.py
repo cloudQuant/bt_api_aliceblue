@@ -103,6 +103,7 @@ from bt_api_aliceblue.symbol_codec import (
     build_default_aliceblue_specs,
     parse_aliceblue_symbol,
 )
+from bt_api_aliceblue.typed_ports import merge_noren_tick_frame
 
 __all__ = [
     "AliceBlueLiveRouteDriver",
@@ -312,6 +313,7 @@ class AliceBlueLiveRouteDriver(AliceBluePaperExecutionMixin):
             spec_resolver=self._lookup_cached_spec,
         )
         self._tickers: OrderedDict[str, TickerSnapshot] = OrderedDict()
+        self._tick_frames: OrderedDict[str, dict[str, Any]] = OrderedDict()
         self._books: OrderedDict[str, OrderBookSnapshot] = OrderedDict()
         self._depth_frames: OrderedDict[str, dict[str, Any]] = OrderedDict()
         self._bars: OrderedDict[tuple[str, str], tuple[BarSnapshot, ...]] = OrderedDict()
@@ -516,7 +518,10 @@ class AliceBlueLiveRouteDriver(AliceBluePaperExecutionMixin):
             return book_snap
 
         if msg_type in {"tk", "tf"}:
-            tk_obj = AliceBlueTickerData(frame, canon, "STK", has_been_json_encoded=True)
+            with self._lock:
+                tick_base = self._tick_frames.get(canon, {}) if msg_type == "tf" else {}
+                merged_tick = merge_noren_tick_frame(tick_base, frame)
+            tk_obj = AliceBlueTickerData(merged_tick, canon, "STK", has_been_json_encoded=True)
             decs = tk_obj.extract_decimals_inr()
             if (
                 decs["last_price"] is None
@@ -524,6 +529,25 @@ class AliceBlueLiveRouteDriver(AliceBluePaperExecutionMixin):
                 and decs["ask_price"] is None
             ):
                 return None
+            if (
+                decs["bid_price"] is not None
+                and decs["ask_price"] is not None
+                and decs["bid_price"] > decs["ask_price"]
+            ):
+                with self._lock:
+                    self._tick_frames.pop(canon, None)
+                gap = StreamGapNotice(
+                    route=self.descriptor.route_key,
+                    stream_epoch="driver-ws",
+                    expected_sequence=1,
+                    observed_sequence=1,
+                    recovery_required=True,
+                    reason=f"inverted_tick_bbo:{canon}",
+                )
+                self._emit_event(strategy_scope=None, payload=gap, allow_coalesce=False)
+                return gap
+            with self._lock:
+                self._cache_put_locked(self._tick_frames, canon, merged_tick)
             tk_snap = TickerSnapshot(
                 route=self.descriptor.route_key,
                 symbol=canon,
@@ -532,7 +556,9 @@ class AliceBlueLiveRouteDriver(AliceBluePaperExecutionMixin):
                 ask_price=decs["ask_price"],
                 bid_size=decs["bid_size"],
                 ask_size=decs["ask_size"],
-                observed_at_utc=parse_aliceblue_timestamp_utc(frame.get("ft")),
+                observed_at_utc=parse_aliceblue_timestamp_utc(
+                    frame.get("ft") if frame.get("ft") is not None else merged_tick.get("ft")
+                ),
             )
             self.seed_ticker(tk_snap)
             return tk_snap

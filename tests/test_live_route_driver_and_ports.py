@@ -1363,3 +1363,166 @@ def test_ocr07_feed_ownership_fill_cursor_decimal_dos_ist_expiry_and_isolation()
         [{"exch": "NFO", "token": "54957", "expiry": "1787769000"}]
     )
     assert specs[0].instrument_id.expiry == "2026-08-27"
+
+
+def test_ocr08_ws_tf_tick_delta_merge_dedup_fingerprints_and_poll_heartbeat_guards() -> None:
+    from bt_api_base.contracts.envelopes import StreamGapNotice
+
+    manifest = build_manifest()
+    desc = manifest.routes["ALICEBLUE___STK"]
+    stream = create_aliceblue_stream_port(account_id=DEMO_USER_ID)
+    stream.start()
+    stream.subscribe(["tick:NSE:22", "depth:NSE:22", "orders"])
+
+    # 1. Incremental `tf` frame with ONLY `lp` preserves `bid_price` / `ask_price` from `tk`!
+    env_tk = stream.ingest_ws_message(
+        {
+            "t": "tk",
+            "e": "NSE",
+            "tk": "22",
+            "lp": "1350.00",
+            "bp1": "1349.95",
+            "sp1": "1350.05",
+            "bq1": "50",
+            "sq1": "40",
+            "ft": "1755600000",
+        }
+    )
+    assert env_tk is not None
+    assert isinstance(env_tk.payload, TickerSnapshot)
+    assert env_tk.payload.bid_price == Decimal("1349.95")
+    assert env_tk.payload.ask_price == Decimal("1350.05")
+
+    # Sub-second BBO change with same `ft` & `lp` produces distinct `dedup_key`!
+    env_tf_bbo = stream.ingest_ws_message(
+        {
+            "t": "tf",
+            "e": "NSE",
+            "tk": "22",
+            "bp1": "1349.90",
+            "ft": "1755600000",
+        }
+    )
+    assert env_tf_bbo is not None
+    assert env_tf_bbo.dedup_key != env_tk.dedup_key
+    assert isinstance(env_tf_bbo.payload, TickerSnapshot)
+    assert env_tf_bbo.payload.last_price == Decimal("1350.00")
+    assert env_tf_bbo.payload.bid_price == Decimal("1349.90")
+    assert env_tf_bbo.payload.ask_price == Decimal("1350.05")
+
+    # LTP-only `tf` delta preserves merged BBO (`1349.90` / `1350.05`), never wiping to None!
+    env_tf_lp = stream.ingest_ws_message(
+        {"t": "tf", "e": "NSE", "tk": "22", "lp": "1350.10", "ft": "1755600001"}
+    )
+    assert env_tf_lp is not None
+    assert isinstance(env_tf_lp.payload, TickerSnapshot)
+    assert env_tf_lp.payload.last_price == Decimal("1350.10")
+    assert env_tf_lp.payload.bid_price == Decimal("1349.90")
+    assert env_tf_lp.payload.ask_price == Decimal("1350.05")
+
+    # 2. Sub-second `df` depth delta & order amend with new price get unique dedup_keys
+    dk1 = stream.ingest_ws_message(
+        {
+            "t": "dk",
+            "e": "NSE",
+            "tk": "22",
+            "bp1": "1349.90",
+            "bq1": "10",
+            "sp1": "1350.10",
+            "sq1": "10",
+            "ft": "1755600001",
+        }
+    )
+    df2 = stream.ingest_ws_message(
+        {"t": "df", "e": "NSE", "tk": "22", "bq1": "25", "ft": "1755600001"}
+    )
+    assert dk1 is not None and df2 is not None
+    assert dk1.dedup_key != df2.dedup_key
+
+    om1 = stream.ingest_ws_message(
+        {
+            "t": "om",
+            "actid": DEMO_USER_ID,
+            "norenordno": "501",
+            "exch": "NSE",
+            "token": "22",
+            "qty": "10",
+            "prc": "1350.00",
+            "status": "OPEN",
+        }
+    )
+    om2 = stream.ingest_ws_message(
+        {
+            "t": "om",
+            "actid": DEMO_USER_ID,
+            "norenordno": "501",
+            "exch": "NSE",
+            "token": "22",
+            "qty": "10",
+            "prc": "1355.00",
+            "status": "OPEN",
+        }
+    )
+    assert om1 is not None and om2 is not None
+    assert om1.dedup_key != om2.dedup_key
+    # Foreign account `om` frame is ignored!
+    assert (
+        stream.ingest_ws_message(
+            {
+                "t": "om",
+                "actid": "FOREIGN_99",
+                "norenordno": "502",
+                "exch": "NSE",
+                "token": "22",
+                "status": "OPEN",
+            }
+        )
+        is None
+    )
+
+    # 3. Driver ingest_noren_ws_frame merges `tf` onto `tk` & emits gap on inverted BBO
+    with AliceBlueLiveRouteDriver(
+        manifest=manifest, descriptor=desc, route_config=_StubRouteConfig(environment="paper")
+    ) as driver:
+        d_tk = driver.ingest_noren_ws_frame(
+            {
+                "t": "tk",
+                "e": "NSE",
+                "tk": "22",
+                "lp": "1350.00",
+                "bp1": "1349.95",
+                "sp1": "1350.05",
+                "ft": "1755600000",
+            }
+        )
+        assert isinstance(d_tk, TickerSnapshot) and d_tk.bid_price == Decimal("1349.95")
+        d_tf = driver.ingest_noren_ws_frame(
+            {"t": "tf", "e": "NSE", "tk": "22", "lp": "1350.02", "ft": "1755600001"}
+        )
+        assert isinstance(d_tf, TickerSnapshot)
+        assert d_tf.bid_price == Decimal("1349.95")
+        assert d_tf.ask_price == Decimal("1350.05")
+
+        gap = driver.ingest_noren_ws_frame(
+            {
+                "t": "tf",
+                "e": "NSE",
+                "tk": "22",
+                "bp1": "1360.00",
+                "sp1": "1350.00",
+                "ft": "1755600002",
+            }
+        )
+        assert isinstance(gap, StreamGapNotice)
+        assert "inverted_tick_bbo" in gap.reason
+
+    # 4. poll_events rejects bool/negative/zero arguments, and heartbeat rejects CRLF/empty user_id
+    for bad_after in (True, False, -1):
+        with pytest.raises(ContractError):
+            stream.poll_events(after_sequence=bad_after)
+    for bad_lim in (True, False, 0, -5):
+        with pytest.raises(ContractError):
+            stream.poll_events(limit=bad_lim)
+    for bad_uid in ("", "   ", "912444\r\n", True):
+        with pytest.raises(ContractError):
+            stream.build_order_ws_heartbeat_frame(user_id=bad_uid)  # type: ignore[arg-type]
