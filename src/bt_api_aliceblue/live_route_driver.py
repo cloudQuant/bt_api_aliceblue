@@ -319,6 +319,7 @@ class AliceBlueLiveRouteDriver(AliceBluePaperExecutionMixin):
         self._paper_balances: dict[str, dict[str, Decimal]] = {}
         self._ensure_paper_account_locked(self._account_id)
         self._paper_locked_by_oid: dict[str, tuple[str, Decimal]] = {}
+        self._paper_short_collateral: dict[tuple[str, str], Decimal] = {}
         self._paper_orders: OrderedDict[str, OrderSnapshot] = OrderedDict()
         self._paper_order_id_by_coid: dict[tuple[str, str], str] = {}
         self._paper_fills: list[FillSnapshot] = []

@@ -698,3 +698,224 @@ def test_bhs05_bars_ohlc_is_closed_reverse_history_hashed_tag_and_reconciliation
         )
         assert can_out.status == WriteStatus.DEFINITE_REJECT
         assert can_out.error_code == "EC997"
+
+
+def test_bhs06_paper_short_margin_conservation_dup_coid_stop_orders_and_cross_symbol_guards() -> (
+    None
+):
+    manifest = build_manifest()
+    desc = manifest.routes["ALICEBLUE___STK"]
+
+    # 1. Zero-equity naked short-sell MUST be rejected (never minting infinite free cash)
+    with AliceBlueLiveRouteDriver(
+        manifest=manifest,
+        descriptor=desc,
+        route_config=_StubRouteConfig(
+            environment="paper",
+            write_enabled=True,
+            options={"initial_equity_inr": "0"},
+        ),
+    ) as broke_driver:
+        broke_driver.seed_ticker(
+            TickerSnapshot(
+                route="ALICEBLUE___STK",
+                symbol="NSE:22",
+                last_price=Decimal("100.00"),
+                bid_price=Decimal("100.00"),
+                ask_price=Decimal("100.05"),
+                observed_at_utc=datetime.now(UTC),
+            )
+        )
+        g_naked = _issue_driver_grant(broke_driver, intent_id="bhs06-0", client_order_id="naked-1")
+        naked_out = broke_driver.send_single_write(
+            g_naked,
+            "place_order",
+            OrderRequest(
+                symbol="NSE:22",
+                side=OrderSide.SELL,
+                order_type=OrderType.LIMIT,
+                quantity=Decimal("10"),
+                quantity_unit="shares",
+                price=Decimal("100.00"),
+                client_order_id="naked-1",
+            ),
+        )
+        assert naked_out.status == WriteStatus.DEFINITE_REJECT
+        assert naked_out.error_code == "INSUFFICIENT_MARGIN"
+        assert broke_driver.fetch_balances(DEMO_USER_ID)[0].available == Decimal("0")
+
+    # 2. Short-sell margin conservation (open short -> cover short), duplicate COID,
+    #    STOP_LIMIT / STOP_MARKET trigger machine, cross-symbol amend/cancel, and marketable amend
+    with AliceBlueLiveRouteDriver(
+        manifest=manifest,
+        descriptor=desc,
+        route_config=_StubRouteConfig(
+            environment="paper",
+            write_enabled=True,
+            options={"initial_equity_inr": "50000"},
+        ),
+    ) as driver:
+        driver.seed_ticker(
+            TickerSnapshot(
+                route="ALICEBLUE___STK",
+                symbol="NSE:22",
+                last_price=Decimal("1000.00"),
+                bid_price=Decimal("1000.00"),
+                ask_price=Decimal("1000.50"),
+                observed_at_utc=datetime.now(UTC),
+            )
+        )
+
+        # Open SHORT 10 @ 1000.00 -> locks 10,000 margin (total equity stays 50,000, NOT 60,000!)
+        g1 = _issue_driver_grant(driver, intent_id="bhs06-1", client_order_id="short-open-1")
+        s_out = driver.send_single_write(
+            g1,
+            "place_order",
+            OrderRequest(
+                symbol="NSE:22",
+                side=OrderSide.SELL,
+                order_type=OrderType.LIMIT,
+                quantity=Decimal("10"),
+                quantity_unit="shares",
+                price=Decimal("1000.00"),
+                client_order_id="short-open-1",
+            ),
+        )
+        assert s_out.status == WriteStatus.SENT
+        assert s_out.order is not None and s_out.order.status == OrderLifecycleStatus.FILLED
+        bal_after_short = driver.fetch_balances(DEMO_USER_ID)[0]
+        assert bal_after_short.available == Decimal("40000.00")
+        assert bal_after_short.locked == Decimal("10000.00")
+        assert bal_after_short.total == Decimal("50000.00")
+
+        # Duplicate client_order_id rejected immediately
+        g_dup = _issue_driver_grant(driver, intent_id="bhs06-dup", client_order_id="short-open-1")
+        dup_out = driver.send_single_write(
+            g_dup,
+            "place_order",
+            OrderRequest(
+                symbol="NSE:22",
+                side=OrderSide.BUY,
+                order_type=OrderType.LIMIT,
+                quantity=Decimal("1"),
+                quantity_unit="shares",
+                price=Decimal("900.00"),
+                client_order_id="short-open-1",
+            ),
+        )
+        assert dup_out.status == WriteStatus.DEFINITE_REJECT
+        assert dup_out.error_code == "DUPLICATE_CLIENT_ORDER_ID"
+
+        # Cover SHORT 10 via STOP_MARKET buy-stop @ 950 when price drops to 940, then bounces to 950
+        driver.seed_ticker(
+            TickerSnapshot(
+                route="ALICEBLUE___STK",
+                symbol="NSE:22",
+                last_price=Decimal("940.00"),
+                bid_price=Decimal("939.95"),
+                ask_price=Decimal("940.00"),
+                observed_at_utc=datetime.now(UTC),
+            )
+        )
+        g_slm = _issue_driver_grant(driver, intent_id="bhs06-slm", client_order_id="stop-cover-1")
+        slm_out = driver.send_single_write(
+            g_slm,
+            "place_order",
+            OrderRequest(
+                symbol="NSE:22",
+                side=OrderSide.BUY,
+                order_type=OrderType.STOP_MARKET,
+                quantity=Decimal("10"),
+                quantity_unit="shares",
+                stop_price=Decimal("950.00"),
+                client_order_id="stop-cover-1",
+            ),
+        )
+        assert slm_out.status == WriteStatus.SENT
+        assert slm_out.order is not None and slm_out.order.status == OrderLifecycleStatus.OPEN
+        assert slm_out.order.venue_extensions["stop_triggered"] is False
+
+        # Cross-symbol cancel/amend MUST be rejected without mutating NSE:22 order
+        g_wrong_sym = _issue_driver_grant(driver, intent_id="bhs06-ws", client_order_id="ws-1")
+        wrong_can = driver.send_single_write(
+            g_wrong_sym,
+            "cancel_order",
+            CancelOrderRequest(symbol="NSE:11536", client_order_id="stop-cover-1"),
+        )
+        assert wrong_can.status == WriteStatus.DEFINITE_REJECT
+        assert wrong_can.error_code == "ORDER_SYMBOL_MISMATCH"
+
+        # Price touches 950.00 -> triggers STOP_MARKET buy-cover @ 950.00 (+500 INR realized PnL!)
+        driver.seed_ticker(
+            TickerSnapshot(
+                route="ALICEBLUE___STK",
+                symbol="NSE:22",
+                last_price=Decimal("950.00"),
+                bid_price=Decimal("949.95"),
+                ask_price=Decimal("950.00"),
+                observed_at_utc=datetime.now(UTC),
+            )
+        )
+        covered_ord = driver.get_order(DEMO_USER_ID, "NSE:22", client_order_id="stop-cover-1")
+        assert covered_ord is not None and covered_ord.status == OrderLifecycleStatus.FILLED
+        assert driver.fetch_positions(DEMO_USER_ID) == ()
+        bal_settled = driver.fetch_balances(DEMO_USER_ID)[0]
+        assert bal_settled.locked == Decimal("0.00")
+        assert bal_settled.available == Decimal("50500.00")
+        assert bal_settled.total == Decimal("50500.00")
+
+        # Resting BUY limit on NFO:61517 (lot_size=25): non-multiple amend rejected (EC954) and
+        # marketable amend crosses immediately
+        driver.seed_ticker(
+            TickerSnapshot(
+                route="ALICEBLUE___STK",
+                symbol="NFO:61517",
+                last_price=Decimal("100.00"),
+                bid_price=Decimal("99.95"),
+                ask_price=Decimal("100.00"),
+                observed_at_utc=datetime.now(UTC),
+            )
+        )
+        g_nfo = _issue_driver_grant(driver, intent_id="bhs06-nfo", client_order_id="nfo-lim-1")
+        nfo_place = driver.send_single_write(
+            g_nfo,
+            "place_order",
+            OrderRequest(
+                symbol="NFO:61517",
+                side=OrderSide.BUY,
+                order_type=OrderType.LIMIT,
+                quantity=Decimal("25"),
+                quantity_unit="shares",
+                price=Decimal("95.00"),
+                client_order_id="nfo-lim-1",
+            ),
+        )
+        assert nfo_place.order is not None and nfo_place.order.status == OrderLifecycleStatus.OPEN
+
+        g_bad_lot = _issue_driver_grant(driver, intent_id="bhs06-lot", client_order_id="lot-1")
+        bad_lot = driver.send_single_write(
+            g_bad_lot,
+            "amend_order",
+            AmendOrderRequest(
+                symbol="NFO:61517",
+                client_order_id="nfo-lim-1",
+                new_quantity=Decimal("26"),
+                quantity_unit="shares",
+            ),
+        )
+        assert bad_lot.status == WriteStatus.DEFINITE_REJECT
+        assert bad_lot.error_code == "EC954"
+
+        # Amend price up to 100.50 (>= ask 100.00) -> fills immediately!
+        g_cross = _issue_driver_grant(driver, intent_id="bhs06-cr", client_order_id="cr-1")
+        cross_out = driver.send_single_write(
+            g_cross,
+            "amend_order",
+            AmendOrderRequest(
+                symbol="NFO:61517",
+                client_order_id="nfo-lim-1",
+                new_price=Decimal("100.50"),
+            ),
+        )
+        assert cross_out.status == WriteStatus.SENT
+        assert cross_out.order is not None and cross_out.order.status == OrderLifecycleStatus.FILLED
