@@ -1526,3 +1526,197 @@ def test_ocr08_ws_tf_tick_delta_merge_dedup_fingerprints_and_poll_heartbeat_guar
     for bad_uid in ("", "   ", "912444\r\n", True):
         with pytest.raises(ContractError):
             stream.build_order_ws_heartbeat_frame(user_id=bad_uid)  # type: ignore[arg-type]
+
+
+def test_ocr03_02_paper_fok_preconsume_ioc_auto_cancel_partial_fill_lots_amend_and_eviction() -> (
+    None
+):
+    from bt_api_base.contracts.models import TimeInForce
+
+    manifest = build_manifest()
+    desc = manifest.routes["ALICEBLUE___STK"]
+    rc = _StubRouteConfig(
+        account_id="paper-ocr03-02",
+        environment="paper",
+        write_enabled=True,
+        options={"initial_equity_inr": "500000"},
+    )
+    with AliceBlueLiveRouteDriver(manifest=manifest, descriptor=desc, route_config=rc) as driver:
+        now = datetime.now(UTC)
+        driver.seed_ticker(
+            TickerSnapshot(
+                route="ALICEBLUE___STK",
+                symbol="NFO:54957",
+                last_price=Decimal("84.00"),
+                bid_price=Decimal("83.95"),
+                ask_price=Decimal("84.00"),
+                observed_at_utc=now,
+            )
+        )
+
+        # 1. FOK raises CapabilityNotSupportedError BEFORE consuming WriteAdmissionGrant!
+        g_fok = _issue_driver_grant(
+            driver,
+            account_id="paper-ocr03-02",
+            intent_id="o32-fok",
+            client_order_id="o32-fok-1",
+        )
+        with pytest.raises(CapabilityNotSupportedError, match="EC932"):
+            driver.send_single_write(
+                g_fok,
+                "place_order",
+                OrderRequest(
+                    symbol="NFO:54957",
+                    side=OrderSide.BUY,
+                    order_type=OrderType.LIMIT,
+                    quantity=Decimal("1"),
+                    quantity_unit="lots",
+                    price=Decimal("84.00"),
+                    time_in_force=TimeInForce.FOK,
+                    client_order_id="o32-fok-1",
+                ),
+            )
+        # Because grant was NOT consumed by the rejected FOK precheck, it remains usable once!
+        out_ioc_miss = driver.send_single_write(
+            g_fok,
+            "place_order",
+            OrderRequest(
+                symbol="NFO:54957",
+                side=OrderSide.BUY,
+                order_type=OrderType.LIMIT,
+                quantity=Decimal("2"),
+                quantity_unit="lots",
+                price=Decimal("80.00"),
+                time_in_force=TimeInForce.IOC,
+                client_order_id="o32-fok-1",
+            ),
+        )
+        # 2. Non-marketable IOC order is immediately CANCELED and releases 100% of locked margin!
+        assert out_ioc_miss.status == WriteStatus.SENT
+        assert out_ioc_miss.order is not None
+        assert out_ioc_miss.order.status == OrderLifecycleStatus.CANCELED
+        assert out_ioc_miss.order.venue_extensions["ioc_unfilled_canceled"] is True
+        bal_after_ioc = driver.fetch_balances("paper-ocr03-02")[0]
+        assert bal_after_ioc.locked == Decimal("0")
+        assert bal_after_ioc.available == Decimal("500000")
+
+        # 3. Resting 2-lot order (NFO:54957 lot_size=50 -> 100 shares): price-only amend with
+        #    quantity_unit="shares" preserves 2 lots (100 shares), never triggering false EC954!
+        g_lots = _issue_driver_grant(
+            driver,
+            account_id="paper-ocr03-02",
+            intent_id="o32-lots",
+            client_order_id="o32-lots-1",
+        )
+        out_lots = driver.send_single_write(
+            g_lots,
+            "place_order",
+            OrderRequest(
+                symbol="NFO:54957",
+                side=OrderSide.BUY,
+                order_type=OrderType.LIMIT,
+                quantity=Decimal("2"),
+                quantity_unit="lots",
+                price=Decimal("80.00"),
+                client_order_id="o32-lots-1",
+            ),
+        )
+        assert out_lots.order is not None and out_lots.order.status == OrderLifecycleStatus.OPEN
+        assert driver.fetch_balances("paper-ocr03-02")[0].locked == Decimal("8000.00")
+
+        g_px = _issue_driver_grant(
+            driver,
+            account_id="paper-ocr03-02",
+            intent_id="o32-px",
+            client_order_id="o32-px-1",
+        )
+        out_px = driver.send_single_write(
+            g_px,
+            "amend_order",
+            AmendOrderRequest(
+                symbol="NFO:54957",
+                client_order_id="o32-lots-1",
+                new_price=Decimal("81.00"),
+                quantity_unit="shares",
+            ),
+        )
+        assert out_px.status == WriteStatus.SENT
+        assert out_px.order is not None
+        assert out_px.order.quantity == Decimal("2")
+        assert out_px.order.quantity_unit == "lots"
+        assert driver.fetch_balances("paper-ocr03-02")[0].locked == Decimal("8100.00")
+
+        # 4. Two-step partial fill accumulates filled_quantity & weighted avg_fill_price and
+        #    keeps margin locked for the unfilled remainder until final fill!
+        with driver._lock:
+            resting = driver._paper_orders[out_px.order.order_id]
+            part1, _, _ = driver._apply_paper_fill_locked(
+                order=resting,
+                fill_price=Decimal("80.00"),
+                fill_qty=Decimal("1"),
+                now_utc=now,
+            )
+            assert part1.status == OrderLifecycleStatus.PARTIALLY_FILLED
+            assert part1.filled_quantity == Decimal("1")
+            assert part1.avg_fill_price == Decimal("80.00")
+            # Remaining 1 lot (= 50 shares @ 81.00 limit) keeps 4050.00 locked!
+            assert driver.fetch_balances("paper-ocr03-02")[0].locked == Decimal("4050.00")
+
+            part2, _, _ = driver._apply_paper_fill_locked(
+                order=part1,
+                fill_price=Decimal("81.00"),
+                fill_qty=Decimal("1"),
+                now_utc=now,
+            )
+            assert part2.status == OrderLifecycleStatus.FILLED
+            assert part2.filled_quantity == Decimal("2")
+            assert part2.avg_fill_price == Decimal("80.50")
+            assert driver.fetch_balances("paper-ocr03-02")[0].locked == Decimal("0.00")
+
+        # 5. EC973 / EC974 SL trigger direction enforced in paper ledger too + bounded history
+        g_973 = _issue_driver_grant(
+            driver,
+            account_id="paper-ocr03-02",
+            intent_id="o32-973",
+            client_order_id="o32-973-1",
+        )
+        out_973 = driver.send_single_write(
+            g_973,
+            "place_order",
+            OrderRequest(
+                symbol="NFO:54957",
+                side=OrderSide.BUY,
+                order_type=OrderType.STOP_LIMIT,
+                quantity=Decimal("1"),
+                quantity_unit="lots",
+                price=Decimal("82.00"),
+                stop_price=Decimal("83.00"),
+                client_order_id="o32-973-1",
+            ),
+        )
+        assert out_973.status == WriteStatus.DEFINITE_REJECT
+        assert out_973.error_code == "EC973"
+
+        driver._max_paper_order_history = 16  # type: ignore[attr-defined]
+        for idx in range(24):
+            g_i = _issue_driver_grant(
+                driver,
+                account_id="paper-ocr03-02",
+                intent_id=f"o32-ev-{idx}",
+                client_order_id=f"o32-ev-c-{idx}",
+            )
+            driver.send_single_write(
+                g_i,
+                "place_order",
+                OrderRequest(
+                    symbol="NFO:54957",
+                    side=OrderSide.BUY,
+                    order_type=OrderType.LIMIT,
+                    quantity=Decimal("1"),
+                    quantity_unit="lots",
+                    price=Decimal("75.00"),
+                    time_in_force=TimeInForce.IOC,
+                    client_order_id=f"o32-ev-c-{idx}",
+                ),
+            )
+        assert len(driver._paper_orders) <= 16

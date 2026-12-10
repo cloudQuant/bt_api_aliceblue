@@ -34,6 +34,7 @@ from bt_api_base.contracts.models import (
     PositionSnapshot,
     QuantityUnit,
     TickerSnapshot,
+    TimeInForce,
 )
 from bt_api_base.contracts.plugins import RouteDescriptor
 from bt_api_base.contracts.write_safety import (
@@ -54,8 +55,13 @@ from bt_api_aliceblue.normalization import (
 __all__ = [
     "ACTIVE_PAPER_STATUSES",
     "DEFAULT_PAPER_REF_PRICES_INR",
+    "MAX_PAPER_FILLS",
+    "MAX_PAPER_ORDER_HISTORY",
     "AliceBluePaperExecutionMixin",
 ]
+
+MAX_PAPER_ORDER_HISTORY = 10_000
+MAX_PAPER_FILLS = 10_000
 
 ACTIVE_PAPER_STATUSES: frozenset[OrderLifecycleStatus] = frozenset(
     {
@@ -212,6 +218,31 @@ class AliceBluePaperExecutionMixin:
         bal["locked"] -= release
         bal["free"] += release
 
+    def _trim_paper_history_locked(self) -> None:
+        max_orders = max(
+            16, int(getattr(self, "_max_paper_order_history", MAX_PAPER_ORDER_HISTORY))
+        )
+        while len(self._paper_orders) > max_orders:
+            evict_oid = next(
+                (
+                    oid
+                    for oid, snap in self._paper_orders.items()
+                    if snap.status not in ACTIVE_PAPER_STATUSES
+                ),
+                None,
+            )
+            if evict_oid is None:
+                break
+            evicted = self._paper_orders.pop(evict_oid)
+            if evicted.client_order_id:
+                coid_key = (evicted.account_id, evicted.client_order_id)
+                if self._paper_order_id_by_coid.get(coid_key) == evict_oid:
+                    self._paper_order_id_by_coid.pop(coid_key, None)
+
+        max_fills = max(16, int(getattr(self, "_max_paper_fills", MAX_PAPER_FILLS)))
+        if len(self._paper_fills) > max_fills:
+            del self._paper_fills[: len(self._paper_fills) - max_fills]
+
     def _apply_paper_fill_locked(
         self,
         *,
@@ -336,6 +367,46 @@ class AliceBluePaperExecutionMixin:
         else:
             self._paper_positions[pos_key] = pos_snap
 
+        prev_filled = max(Decimal("0"), order.filled_quantity)
+        cum_filled = prev_filled + fill_qty
+        prev_fill_avg = (
+            order.avg_fill_price
+            if (order.avg_fill_price is not None and order.avg_fill_price > Decimal("0"))
+            else fill_price
+        )
+        weighted_avg_fill = (
+            ((prev_filled * prev_fill_avg) + (fill_qty * fill_price)) / cum_filled
+            if cum_filled > Decimal("0")
+            else fill_price
+        )
+        is_complete = cum_filled >= order.quantity
+        next_status = (
+            OrderLifecycleStatus.FILLED if is_complete else OrderLifecycleStatus.PARTIALLY_FILLED
+        )
+
+        if not is_complete:
+            rem_units = max(Decimal("0"), (order.quantity - cum_filled) * lot_mult)
+            stop_raw_ext = order.venue_extensions.get("stop_price")
+            rem_stop = to_decimal(stop_raw_ext, "0") if stop_raw_ext is not None else None
+            rem_req = self._compute_required_order_margin_locked(
+                account_id=order.account_id,
+                canon=order.symbol,
+                side=order.side,
+                units_dec=rem_units,
+                limit_price=order.price,
+                stop_price=(
+                    rem_stop if (rem_stop is not None and rem_stop > Decimal("0")) else None
+                ),
+                spec=spec,
+                exclude_oid=order.order_id,
+            )
+            if rem_req > Decimal("0"):
+                re_lock = min(bal["free"], rem_req)
+                if re_lock > Decimal("0"):
+                    bal["free"] -= re_lock
+                    bal["locked"] += re_lock
+                    self._paper_locked_by_oid[order.order_id] = (order.account_id, re_lock)
+
         filled_order = OrderSnapshot(
             route=order.route,
             account_id=order.account_id,
@@ -344,12 +415,12 @@ class AliceBluePaperExecutionMixin:
             client_order_id=order.client_order_id,
             side=order.side,
             order_type=order.order_type,
-            status=OrderLifecycleStatus.FILLED,
+            status=next_status,
             quantity=order.quantity,
-            filled_quantity=fill_qty,
+            filled_quantity=cum_filled,
             quantity_unit=order.quantity_unit,
             price=order.price,
-            avg_fill_price=fill_price,
+            avg_fill_price=weighted_avg_fill,
             position_effect=order.position_effect,
             strategy_id=order.strategy_id,
             updated_at_utc=now_utc,
@@ -383,6 +454,7 @@ class AliceBluePaperExecutionMixin:
             },
         )
         self._paper_fills.append(fill_snap)
+        self._trim_paper_history_locked()
         return filled_order, fill_snap, pos_snap
 
     def _try_match_paper_order_locked(
@@ -615,20 +687,45 @@ class AliceBluePaperExecutionMixin:
             spec = self.get_instrument_spec(canon)
             _units_int, units_dec = resolve_order_quantity(request, spec)
             coid = request.client_order_id or native_id.client_order_id
-            explicit_tag = (
-                str(ext.get("order_tag") or ext.get("tag")).strip()
-                if (ext.get("order_tag") is not None or ext.get("tag") is not None)
-                else None
+            raw_explicit_tag = (
+                ext.get("order_tag") if ext.get("order_tag") is not None else ext.get("tag")
             )
+            if isinstance(raw_explicit_tag, bool):
+                raise ContractError("[ALICEBLUE] order_tag must not be bool (EC984)")
+            explicit_tag = str(raw_explicit_tag) if raw_explicit_tag is not None else None
             tag_str = derive_aliceblue_order_tag(coid, explicit_tag=explicit_tag)
         except (UnsupportedQuantityConversionError, ContractError) as exc:
+            err_txt = str(exc)
+            err_code = (
+                "EC954"
+                if "EC954" in err_txt
+                else (
+                    "EC948"
+                    if "EC948" in err_txt
+                    else (
+                        "EC904"
+                        if "EC904" in err_txt
+                        else ("EC984" if "EC984" in err_txt else "EC912")
+                    )
+                )
+            )
             return WriteOutcome(
                 status=WriteStatus.DEFINITE_REJECT,
                 intent_id=grant.intent_id,
                 route=self.descriptor.route_key,
                 native_identity=native_id,
-                error_code="EC954" if "EC954" in str(exc) else "EC912",
-                error_message=str(exc),
+                error_code=err_code,
+                error_message=err_txt,
+            )
+
+        if spec.min_qty is not None and spec.min_qty > Decimal("0") and units_dec < spec.min_qty:
+            return WriteOutcome(
+                status=WriteStatus.DEFINITE_REJECT,
+                intent_id=grant.intent_id,
+                route=self.descriptor.route_key,
+                native_identity=native_id,
+                error_code="EC904",
+                error_message=f"Order quantity {units_dec} is below min_qty {spec.min_qty}",
             )
 
         if request.order_type in {OrderType.LIMIT, OrderType.STOP_LIMIT} and (
@@ -639,7 +736,7 @@ class AliceBluePaperExecutionMixin:
                 intent_id=grant.intent_id,
                 route=self.descriptor.route_key,
                 native_identity=native_id,
-                error_code="EC950",
+                error_code="EC950" if request.price is None else "EC958",
                 error_message=f"{request.order_type.value} order requires price > 0",
             )
 
@@ -668,6 +765,29 @@ class AliceBluePaperExecutionMixin:
                         f"Stop trigger price {cand_stop} not aligned to tick_size {spec.tick_size}"
                     ),
                 )
+            if request.order_type == OrderType.STOP_LIMIT and request.price is not None:
+                if request.side == OrderSide.BUY and cand_stop > request.price:
+                    return WriteOutcome(
+                        status=WriteStatus.DEFINITE_REJECT,
+                        intent_id=grant.intent_id,
+                        route=self.descriptor.route_key,
+                        native_identity=native_id,
+                        error_code="EC973",
+                        error_message=(
+                            f"BUY SL trigger ({cand_stop}) cannot exceed price ({request.price})"
+                        ),
+                    )
+                if request.side == OrderSide.SELL and cand_stop < request.price:
+                    return WriteOutcome(
+                        status=WriteStatus.DEFINITE_REJECT,
+                        intent_id=grant.intent_id,
+                        route=self.descriptor.route_key,
+                        native_identity=native_id,
+                        error_code="EC974",
+                        error_message=(
+                            f"SELL SL trigger ({cand_stop}) cannot be below price ({request.price})"
+                        ),
+                    )
             stop_px = cand_stop
 
         if request.price is not None and (request.price % spec.tick_size) != Decimal("0"):
@@ -726,11 +846,13 @@ class AliceBluePaperExecutionMixin:
                 bal["locked"] += required
                 self._paper_locked_by_oid[oid] = (native_id.account_id, required)
 
+            validity_str = "IOC" if request.time_in_force == TimeInForce.IOC else "DAY"
             order_ext: dict[str, Any] = {
                 "exchange": "ALICEBLUE",
                 "execution_backend": "local_paper",
                 "simulated": True,
                 "order_tag": tag_str,
+                "validity": validity_str,
             }
             if stop_px is not None:
                 order_ext["stop_price"] = str(stop_px)
@@ -762,6 +884,33 @@ class AliceBluePaperExecutionMixin:
             fill_ev: FillSnapshot | None = None
             if seeded_tk is not None:
                 snap, fill_ev = self._try_match_paper_order_locked(snap, seeded_tk, now_utc)
+
+            if request.time_in_force == TimeInForce.IOC and snap.status in ACTIVE_PAPER_STATUSES:
+                self._release_paper_order_lock_locked(snap.order_id)
+                snap = OrderSnapshot(
+                    route=snap.route,
+                    account_id=snap.account_id,
+                    symbol=snap.symbol,
+                    order_id=snap.order_id,
+                    client_order_id=snap.client_order_id,
+                    side=snap.side,
+                    order_type=snap.order_type,
+                    status=OrderLifecycleStatus.CANCELED,
+                    quantity=snap.quantity,
+                    filled_quantity=snap.filled_quantity,
+                    quantity_unit=snap.quantity_unit,
+                    price=snap.price,
+                    avg_fill_price=snap.avg_fill_price,
+                    position_effect=snap.position_effect,
+                    strategy_id=snap.strategy_id,
+                    updated_at_utc=now_utc,
+                    venue_extensions={
+                        **dict(snap.venue_extensions),
+                        "ioc_unfilled_canceled": True,
+                    },
+                )
+                self._paper_orders[oid] = snap
+                self._trim_paper_history_locked()
 
         if fill_ev is not None:
             self._emit_event(
@@ -849,11 +998,26 @@ class AliceBluePaperExecutionMixin:
                     ),
                 )
 
-            q_unit: QuantityUnit = (
-                request.quantity_unit
-                if request.quantity_unit is not None
-                else existing.quantity_unit
-            )
+            if request.quantity_unit not in {None, "shares", "lots"}:
+                return WriteOutcome(
+                    status=WriteStatus.DEFINITE_REJECT,
+                    intent_id=grant.intent_id,
+                    route=self.descriptor.route_key,
+                    native_identity=native_id,
+                    error_code="EC980",
+                    error_message=f"Unsupported quantity_unit {request.quantity_unit!r}",
+                )
+            if request.new_quantity is not None:
+                new_qty = request.new_quantity
+                q_unit: QuantityUnit = (
+                    request.quantity_unit
+                    if request.quantity_unit is not None
+                    else existing.quantity_unit
+                )
+            else:
+                new_qty = existing.quantity
+                q_unit = existing.quantity_unit
+
             new_px = request.new_price if request.new_price is not None else existing.price
             if existing.order_type in {OrderType.LIMIT, OrderType.STOP_LIMIT}:
                 if new_px is None:
@@ -876,9 +1040,6 @@ class AliceBluePaperExecutionMixin:
                             f"{existing.order_type.value} amend price must be > 0 ({new_px})"
                         ),
                     )
-            new_qty = (
-                request.new_quantity if request.new_quantity is not None else existing.quantity
-            )
             if new_qty <= Decimal("0") or new_qty != new_qty.to_integral_value():
                 return WriteOutcome(
                     status=WriteStatus.DEFINITE_REJECT,
@@ -906,6 +1067,20 @@ class AliceBluePaperExecutionMixin:
                         ),
                     )
                 new_units = new_qty
+
+            if (
+                spec.min_qty is not None
+                and spec.min_qty > Decimal("0")
+                and new_units < spec.min_qty
+            ):
+                return WriteOutcome(
+                    status=WriteStatus.DEFINITE_REJECT,
+                    intent_id=grant.intent_id,
+                    route=self.descriptor.route_key,
+                    native_identity=native_id,
+                    error_code="EC904",
+                    error_message=f"Amended quantity {new_units} is below min_qty {spec.min_qty}",
+                )
 
             max_allowed = (
                 min(spec.max_qty, ALICEBLUE_MAX_ORDER_QUANTITY)
@@ -975,6 +1150,34 @@ class AliceBluePaperExecutionMixin:
                 eff_stop = cand_stop
                 updated_ext["stop_price"] = str(cand_stop)
 
+            if (
+                existing.order_type == OrderType.STOP_LIMIT
+                and new_px is not None
+                and eff_stop is not None
+            ):
+                if existing.side == OrderSide.BUY and eff_stop > new_px:
+                    return WriteOutcome(
+                        status=WriteStatus.DEFINITE_REJECT,
+                        intent_id=grant.intent_id,
+                        route=self.descriptor.route_key,
+                        native_identity=native_id,
+                        error_code="EC973",
+                        error_message=(
+                            f"BUY SL trigger ({eff_stop}) cannot exceed price ({new_px})"
+                        ),
+                    )
+                if existing.side == OrderSide.SELL and eff_stop < new_px:
+                    return WriteOutcome(
+                        status=WriteStatus.DEFINITE_REJECT,
+                        intent_id=grant.intent_id,
+                        route=self.descriptor.route_key,
+                        native_identity=native_id,
+                        error_code="EC974",
+                        error_message=(
+                            f"SELL SL trigger ({eff_stop}) cannot be below price ({new_px})"
+                        ),
+                    )
+
             rem_new_units = new_units - existing_filled_units
             required = self._compute_required_order_margin_locked(
                 account_id=existing.account_id,
@@ -1005,6 +1208,15 @@ class AliceBluePaperExecutionMixin:
                 bal["locked"] += required
                 self._paper_locked_by_oid[existing.order_id] = (existing.account_id, required)
 
+            amended_filled_qty = (
+                existing.filled_quantity
+                if q_unit == existing.quantity_unit
+                else (
+                    existing_filled_units / lot_size
+                    if (q_unit == "lots" and lot_size > Decimal("0"))
+                    else existing_filled_units
+                )
+            )
             now_utc = datetime.now(UTC)
             amended = OrderSnapshot(
                 route=existing.route,
@@ -1016,7 +1228,7 @@ class AliceBluePaperExecutionMixin:
                 order_type=existing.order_type,
                 status=existing.status,
                 quantity=new_qty,
-                filled_quantity=existing.filled_quantity,
+                filled_quantity=amended_filled_qty,
                 quantity_unit=q_unit,
                 price=new_px,
                 avg_fill_price=existing.avg_fill_price,
@@ -1139,6 +1351,7 @@ class AliceBluePaperExecutionMixin:
                 venue_extensions=dict(existing.venue_extensions),
             )
             self._paper_orders[canceled.order_id] = canceled
+            self._trim_paper_history_locked()
         return WriteOutcome(
             status=WriteStatus.SENT,
             intent_id=grant.intent_id,
