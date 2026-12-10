@@ -19,6 +19,7 @@ from bt_api_base.containers.orderbooks.orderbook import OrderBookData
 from bt_api_aliceblue.containers._helpers import (
     clean_token_id,
     decode_aliceblue_json,
+    parse_epoch_seconds,
     snapshot_payload,
 )
 from bt_api_aliceblue.normalization import to_decimal
@@ -128,6 +129,7 @@ class AliceBlueOrderBookData(OrderBookData):
         self.order_book_symbol_name = (
             f"{exch}:{tok}" if (exch and tok is not None) else self.symbol_name
         )
+        self.server_time = parse_epoch_seconds(frame.get("ft") or frame.get("ltt"))
 
         bids, asks = parse_noren_depth_levels(frame)
         self.bid_price_list = [float(px) for px, _qty, _cnt in bids]
@@ -138,6 +140,34 @@ class AliceBlueOrderBookData(OrderBookData):
         self.ask_trade_nums = [cnt for _px, _qty, cnt in asks]
         self.has_been_init_data = True
         return self
+
+    def get_server_time(self) -> float | None:
+        self._ensure_init()
+        return self.server_time
+
+    def get_bid_price_list(self) -> list[float]:
+        self._ensure_init()
+        return list(self.bid_price_list) if self.bid_price_list is not None else []
+
+    def get_ask_price_list(self) -> list[float]:
+        self._ensure_init()
+        return list(self.ask_price_list) if self.ask_price_list is not None else []
+
+    def get_bid_volume_list(self) -> list[float]:
+        self._ensure_init()
+        return list(self.bid_volume_list) if self.bid_volume_list is not None else []
+
+    def get_ask_volume_list(self) -> list[float]:
+        self._ensure_init()
+        return list(self.ask_volume_list) if self.ask_volume_list is not None else []
+
+    def get_bid_trade_nums(self) -> list[int]:
+        self._ensure_init()
+        return list(self.bid_trade_nums) if self.bid_trade_nums is not None else []
+
+    def get_ask_trade_nums(self) -> list[int]:
+        self._ensure_init()
+        return list(self.ask_trade_nums) if self.ask_trade_nums is not None else []
 
     def extract_decimal_levels(
         self,

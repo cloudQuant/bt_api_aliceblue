@@ -38,10 +38,25 @@ def extract_aliceblue_ticker_row(
         return {}
     if target_token:
         want = clean_token_id(target_token) or target_token.strip()
+        any_row_has_token = False
         for row in rows:
-            tok_raw = row.get("tk") if row.get("tk") is not None else row.get("token")
-            if clean_token_id(tok_raw) == want:
+            tok_raw = (
+                row.get("tk")
+                if row.get("tk") is not None
+                else (row.get("token") if row.get("token") is not None else row.get("instrumentId"))
+            )
+            tok_clean = clean_token_id(tok_raw)
+            if tok_clean is not None or (
+                tok_raw is not None
+                and not isinstance(tok_raw, bool)
+                and str(tok_raw).strip() not in {"", "--"}
+            ):
+                any_row_has_token = True
+            if tok_clean == want:
                 return row
+        if len(rows) == 1 and not any_row_has_token:
+            return rows[0]
+        return {}
     return rows[0]
 
 
@@ -92,7 +107,11 @@ class AliceBlueTickerData(TickerData):
 
         row = extract_aliceblue_ticker_row(self.ticker_data, target_token=self._target_token)
         exch = str(row.get("e") or row.get("exchange") or "").strip().upper()
-        tok = clean_token_id(row.get("tk") if row.get("tk") is not None else row.get("token"))
+        tok = clean_token_id(
+            row.get("tk")
+            if row.get("tk") is not None
+            else (row.get("token") if row.get("token") is not None else row.get("instrumentId"))
+        )
         if exch and tok is not None:
             self.ticker_symbol_name = f"{exch}:{tok}"
         else:

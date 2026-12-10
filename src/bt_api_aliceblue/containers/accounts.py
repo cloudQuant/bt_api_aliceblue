@@ -15,6 +15,7 @@ from bt_api_aliceblue.containers._helpers import (
     clean_id_text,
     decode_aliceblue_json,
     extract_limits_metrics,
+    extract_result_rows,
     snapshot_payload,
 )
 
@@ -57,11 +58,16 @@ class AliceBlueBalanceData(BalanceData):
 
         metrics = extract_limits_metrics(self.balance_data)
         raw = self.balance_data if isinstance(self.balance_data, Mapping) else {}
+        rows = extract_result_rows(self.balance_data)
+        first_row: Mapping[str, Any] = rows[0] if rows else {}
         self.account_id = (
             clean_id_text(self._explicit_account_id)
             or clean_id_text(raw.get("account_id"))
             or clean_id_text(raw.get("clientId"))
             or clean_id_text(raw.get("userId"))
+            or clean_id_text(first_row.get("clientId"))
+            or clean_id_text(first_row.get("account_id"))
+            or clean_id_text(first_row.get("userId"))
             or ""
         )
         self.account_type = str(raw.get("currency") or self.symbol_name or "INR")
@@ -126,11 +132,16 @@ class AliceBlueAccountData(AccountData):
 
         metrics = extract_limits_metrics(self.account_data)
         raw = self.account_data if isinstance(self.account_data, Mapping) else {}
+        rows = extract_result_rows(self.account_data)
+        first_row: Mapping[str, Any] = rows[0] if rows else {}
         self.account_id = (
             clean_id_text(self._explicit_account_id)
             or clean_id_text(raw.get("account_id"))
             or clean_id_text(raw.get("clientId"))
             or clean_id_text(raw.get("userId"))
+            or clean_id_text(first_row.get("clientId"))
+            or clean_id_text(first_row.get("account_id"))
+            or clean_id_text(first_row.get("userId"))
             or ""
         )
         self.account_type = str(raw.get("currency") or self.symbol_name or "INR")

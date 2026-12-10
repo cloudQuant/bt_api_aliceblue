@@ -137,7 +137,11 @@ class AliceBlueOrderData(OrderData):
             and not isinstance(row.get("status"), bool)
             and str(row.get("status")).strip().upper() not in {"", "OK", "SUCCESS", "NONE"}
         )
-        is_place_ack = bool(oid and not has_lifecycle_status)
+        is_resting_gtt_row = bool(
+            row.get("gttType") is not None
+            or str(row.get("validity") or "").strip().upper() == "GTT"
+        )
+        is_place_ack = bool(oid and not has_lifecycle_status and not is_resting_gtt_row)
 
         exch = str(row.get("exchange") or row.get("exch") or "").strip().upper()
         inst_id = clean_token_id(
@@ -167,11 +171,12 @@ class AliceBlueOrderData(OrderData):
         else:
             self.order_side = None
 
-        otype_raw = (
-            str(row.get("orderType") or row.get("priceType") or row.get("prctyp") or "")
-            .strip()
-            .upper()
-        )
+        raw_order_type = str(row.get("orderType") or "").strip().upper()
+        raw_price_type = str(row.get("priceType") or row.get("prctyp") or "").strip().upper()
+        if raw_order_type in {"REGULAR", "AMO", "CO", "BO", "OCO"} and raw_price_type:
+            otype_raw = raw_price_type
+        else:
+            otype_raw = raw_order_type or raw_price_type
         self.order_type = otype_raw or None
         self.origin_order_type = (
             str(row.get("product") or row.get("prd") or row.get("pcode") or "").strip().upper()
@@ -205,9 +210,12 @@ class AliceBlueOrderData(OrderData):
         raw_status = (
             row.get("orderStatus") if row.get("orderStatus") is not None else row.get("status")
         )
-        self.order_status = map_aliceblue_container_order_status(
-            raw_status, is_place_ack=is_place_ack
-        )
+        if not has_lifecycle_status and is_resting_gtt_row and oid:
+            self.order_status = OrderStatus.ACCEPTED
+        else:
+            self.order_status = map_aliceblue_container_order_status(
+                raw_status, is_place_ack=is_place_ack
+            )
         self.server_time = parse_epoch_seconds(
             row.get("exchangeUpdateTime")
             or row.get("brokerUpdateTime")

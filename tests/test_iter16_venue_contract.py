@@ -426,3 +426,161 @@ class TestAliceBlueVenueContractSuite(BaseVenueContractSuite):
         )
         assert bool_status_err is not None
         assert bool_status_err.code == UnifiedErrorCode.API_ERROR
+
+    def test_ocr09_container_multi_segment_limits_strict_ticker_bar_gtt_position_and_book(
+        self,
+    ) -> None:
+        import pytest
+        from bt_api_base.containers.orders.order import OrderStatus
+
+        # 1. Multi-segment limits: authoritative ALL row wins; distinct segments sum cleanly
+        multi_with_all = {
+            "status": "Ok",
+            "result": [
+                {"segment": "EQUITY", "clientId": "912444", "tradingLimit": 100000.0},
+                {"segment": "COMMODITY", "clientId": "912444", "tradingLimit": 50000.0},
+                {
+                    "segment": "ALL",
+                    "clientId": "912444",
+                    "tradingLimit": 150000.0,
+                    "utilizedMargin": 25000.0,
+                },
+            ],
+        }
+        acct_all = AliceBlueAccountData(multi_with_all, "INR", "STK", has_been_json_encoded=True)
+        assert acct_all.get_account_id() == "912444"
+        assert acct_all.get_available_margin() == 150000.0
+        assert acct_all.get_used_margin() == 25000.0
+
+        multi_distinct = {
+            "status": "Ok",
+            "result": [
+                {
+                    "segment": "EQUITY",
+                    "clientId": "912444",
+                    "tradingLimit": 100000.0,
+                    "utilizedMargin": 10000.0,
+                },
+                {
+                    "segment": "COMMODITY",
+                    "clientId": "912444",
+                    "tradingLimit": 50000.0,
+                    "utilizedMargin": 5000.0,
+                },
+                # Duplicate segment row must be deduplicated
+                {
+                    "segment": "EQUITY",
+                    "clientId": "912444",
+                    "tradingLimit": 100000.0,
+                    "utilizedMargin": 10000.0,
+                },
+            ],
+        }
+        bal_multi = AliceBlueBalanceData(multi_distinct, "INR", "STK", has_been_json_encoded=True)
+        assert bal_multi.get_account_id() == "912444"
+        assert bal_multi.get_available() == 150000.0
+        assert bal_multi.get_locked() == 15000.0
+
+        # 2. Strict ticker target_token: unmatched token never returns another scrip's price
+        ohlc = load_golden("multi_ohlc.json")
+        tk_miss = AliceBlueTickerData(
+            ohlc, "NSE:999999", "STK", has_been_json_encoded=True, target_token="999999"
+        )
+        assert tk_miss.get_last_price() is None
+        assert tk_miss.extract_decimals_inr()["last_price"] is None
+
+        # 3. Bar close_time & bar_status reflect timeframe duration and wall-clock completion
+        past_bar = AliceBlueBarData(
+            {
+                "time": "2020-05-19 09:15:00",
+                "open": 100.0,
+                "high": 102.0,
+                "low": 99.0,
+                "close": 101.0,
+                "volume": 500.0,
+            },
+            "NSE:22",
+            "STK",
+            has_been_json_encoded=True,
+            timeframe="1m",
+        ).init_data()
+        assert past_bar.open_time is not None
+        assert past_bar.close_time == pytest.approx(past_bar.open_time + 60.0)
+        assert past_bar.bar_status is True
+
+        future_bar = AliceBlueBarData(
+            {
+                "time": "2099-05-19 09:15:00",
+                "open": 100.0,
+                "high": 102.0,
+                "low": 99.0,
+                "close": 101.0,
+                "volume": 500.0,
+            },
+            "NSE:22",
+            "STK",
+            has_been_json_encoded=True,
+            timeframe="1d",
+        ).init_data()
+        assert future_bar.open_time is not None
+        assert future_bar.close_time == pytest.approx(future_bar.open_time + 86400.0)
+        assert future_bar.bar_status is False
+
+        # 4. Official GTT order book row: orderType=REGULAR + priceType=LIMIT -> LIMIT & ACCEPTED
+        gtt_book = load_golden("gtt_order_book.json")
+        gtt_order = AliceBlueOrderData(
+            gtt_book["result"][0], "NSE:11536", "STK", has_been_json_encoded=True
+        ).init_data()
+        assert gtt_order.order_id == "25062500000298"
+        assert gtt_order.order_type == "LIMIT"
+        assert gtt_order.order_status == OrderStatus.ACCEPTED
+        assert gtt_order.stop_loss_trigger_price == 3599.0
+
+        # Place-order ack without gttType/validity still maps to SUBMITTED
+        place_ack = load_golden("place_order_success.json")
+        ack_order = AliceBlueOrderData(
+            place_ack, "NSE:22", "STK", has_been_json_encoded=True
+        ).init_data()
+        assert ack_order.order_status == OrderStatus.SUBMITTED
+
+        # 5. Position unrealized PnL fallback from golden positions.json + Trade client_order_id
+        positions = load_golden("positions.json")
+        pos = AliceBluePositionData(
+            positions["result"][0], "NSE:14366", "STK", has_been_json_encoded=True
+        ).init_data()
+        assert pos.position_unrealized_pnl == pytest.approx(43.0)
+
+        trd = AliceBlueTradeData(
+            {
+                "exchange": "NSE",
+                "instrumentId": "22",
+                "exchangeTradeId": "T9001",
+                "brokerOrderId": "O9001",
+                "orderTag": "bt-client-tag-9",
+                "transactionType": "BUY",
+                "tradedPrice": 1350.0,
+                "filledQuantity": 5,
+            },
+            "NSE:22",
+            "STK",
+            has_been_json_encoded=True,
+        )
+        assert trd.get_client_order_id() == "bt-client-tag-9"
+
+        # 6. OrderBook server_time & defensive list copies both before and after freeze()
+        ws_frames = load_golden("ws_frames.json")
+        ob = AliceBlueOrderBookData(
+            ws_frames["noren_depth_ack"], "NFO:54957", "STK", has_been_json_encoded=True
+        )
+        assert ob.get_server_time() is not None
+        bids_before = ob.get_bid_price_list()
+        assert isinstance(bids_before, list) and len(bids_before) == 5
+        bids_before.append(999999.0)
+        assert len(ob.get_bid_price_list()) == 5
+        ob.freeze()
+        bids_after = ob.get_bid_price_list()
+        asks_after = ob.get_ask_price_list()
+        nums_after = ob.get_bid_trade_nums()
+        assert isinstance(bids_after, list) and len(bids_after) == 5
+        assert isinstance(asks_after, list) and len(asks_after) == 5
+        assert isinstance(nums_after, list) and len(nums_after) == 5

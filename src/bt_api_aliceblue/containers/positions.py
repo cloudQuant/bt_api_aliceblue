@@ -120,6 +120,13 @@ class AliceBluePositionData(PositionData):
         self.mark_price = opt_decimal_float(row.get("ltp"))
         self.position_realized_pnl = opt_decimal_float(row.get("realizedPnl"))
         self.position_unrealized_pnl = opt_decimal_float(row.get("unrealizedPnl"))
+        if self.position_unrealized_pnl is None:
+            ltp_dec = to_decimal(row.get("ltp"), "0")
+            mult = to_decimal(row.get("multiplier"), "1")
+            if mult <= Decimal("0"):
+                mult = Decimal("1")
+            if ltp_dec > Decimal("0") and net_avg > Decimal("0") and net_qty != Decimal("0"):
+                self.position_unrealized_pnl = float((ltp_dec - net_avg) * net_qty * mult)
         self.position_id = f"{self.position_symbol_name}:{self.margin_type or 'CNC'}"
         self.has_been_init_data = True
         return self

@@ -117,11 +117,8 @@ def parse_epoch_seconds(raw_ts: Any) -> float | None:
     return parse_aliceblue_timestamp_utc(raw_ts).timestamp()
 
 
-def extract_limits_metrics(raw: Any) -> dict[str, Decimal]:
-    """Extract canonical INR margin/balance figures from `GET /open-api/od/v1/limits`."""
-    rows = extract_result_rows(raw)
-    row: Mapping[str, Any] = rows[0] if rows else (raw if isinstance(raw, Mapping) else {})
-
+def _extract_single_row_limits_metrics(row: Mapping[str, Any]) -> dict[str, Decimal]:
+    """Extract canonical INR margin/balance figures from a single limits segment row."""
     if "available_margin" in row or ("cash" in row and "tradingLimit" not in row):
         avail = to_decimal(row.get("available_margin", row.get("cash", "0")), "0")
         used = to_decimal(row.get("used_margin", "0"), "0")
@@ -173,3 +170,50 @@ def extract_limits_metrics(raw: Any) -> dict[str, Decimal]:
         "exposure_margin": exposure,
         "unrealized_pnl": Decimal("0"),
     }
+
+
+_LIMITS_METRIC_KEYS: tuple[str, ...] = (
+    "total_margin",
+    "available_margin",
+    "used_margin",
+    "opening_cash",
+    "collateral_margin",
+    "intraday_payin",
+    "blocked_for_payout",
+    "span_margin",
+    "exposure_margin",
+    "unrealized_pnl",
+)
+
+
+def extract_limits_metrics(raw: Any) -> dict[str, Decimal]:
+    """Extract canonical INR margin/balance figures from `GET /open-api/od/v1/limits`.
+
+    Honors official multi-segment responses:
+    - If an authoritative `segment == "ALL"` (or `"TOTAL"`) summary row is present, use it.
+    - Otherwise, aggregate distinct segment rows (e.g. `EQUITY` + `COMMODITY`) rather than
+      silently truncating to `rows[0]`.
+    """
+    rows = extract_result_rows(raw)
+    if not rows:
+        return _extract_single_row_limits_metrics(raw if isinstance(raw, Mapping) else {})
+    if len(rows) == 1:
+        return _extract_single_row_limits_metrics(rows[0])
+
+    for row in rows:
+        seg = str(row.get("segment") or row.get("category") or "").strip().upper()
+        if seg in {"ALL", "TOTAL"}:
+            return _extract_single_row_limits_metrics(row)
+
+    totals: dict[str, Decimal] = {k: Decimal("0") for k in _LIMITS_METRIC_KEYS}
+    seen_segments: set[str] = set()
+    for row in rows:
+        seg = str(row.get("segment") or row.get("category") or "").strip().upper()
+        if seg:
+            if seg in seen_segments:
+                continue
+            seen_segments.add(seg)
+        part = _extract_single_row_limits_metrics(row)
+        for k in _LIMITS_METRIC_KEYS:
+            totals[k] += part[k]
+    return totals

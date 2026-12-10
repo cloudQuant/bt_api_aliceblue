@@ -86,6 +86,11 @@ class AliceBlueTradeData(TradeData):
         self.order_id = clean_id_text(row.get("brokerOrderId")) or clean_id_text(
             row.get("exchangeOrderId")
         )
+        self.client_order_id = (
+            clean_id_text(row.get("orderTag"))
+            or clean_id_text(row.get("remarks"))
+            or clean_id_text(row.get("clientOrderId"))
+        )
         side_raw = str(row.get("transactionType") or "").strip().upper()
         self.trade_side = (
             "SELL" if side_raw in {"SELL", "S"} else ("BUY" if side_raw in {"BUY", "B"} else None)
