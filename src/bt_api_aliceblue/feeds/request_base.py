@@ -61,6 +61,7 @@ from bt_api_aliceblue.auth import (
 from bt_api_aliceblue.environment import (
     AliceBlueEndpointProfile,
     AliceBlueEnvironment,
+    parse_aliceblue_environment,
 )
 from bt_api_aliceblue.errors import AliceBlueErrorTranslator, is_aliceblue_payload_success
 from bt_api_aliceblue.exchange_data import AliceBlueExchangeDataStock
@@ -186,8 +187,12 @@ class AliceBlueRequestData(Feed, RestFeedMixin):
         timeout_sec = float(working_kwargs.pop("timeout_sec", working_kwargs.get("timeout", 10.0)))
         max_read_retries = int(working_kwargs.pop("max_read_retries", 2))
 
+        resolved_env = parse_aliceblue_environment(
+            str(raw_env) if raw_env is not None else None,
+            paper=raw_paper,
+        )
         if allow_env_credentials:
-            self._populate_env_credentials_if_missing(working_kwargs)
+            self._populate_env_credentials_if_missing(working_kwargs, environment=resolved_env)
         binding = extract_aliceblue_credentials(working_kwargs)
 
         working_kwargs.setdefault("exchange_name", "ALICEBLUE")
@@ -263,14 +268,21 @@ class AliceBlueRequestData(Feed, RestFeedMixin):
             raise
 
     @staticmethod
-    def _populate_env_credentials_if_missing(target: dict[str, Any]) -> None:
+    def _populate_env_credentials_if_missing(
+        target: dict[str, Any],
+        *,
+        environment: AliceBlueEnvironment = "live",
+    ) -> None:
+        if environment == "paper":
+            return
+        prefix = "ALICEBLUE_SANDBOX_" if environment == "sandbox" else "ALICEBLUE_"
         env_mapping = {
-            "api_key": "ALICEBLUE_APP_CODE",
-            "api_secret": "ALICEBLUE_API_SECRET",
-            "user_session": "ALICEBLUE_USER_SESSION",
-            "auth_code": "ALICEBLUE_AUTH_CODE",
-            "user_id": "ALICEBLUE_USER_ID",
-            "device_id": "ALICEBLUE_DEVICE_ID",
+            "api_key": f"{prefix}APP_CODE",
+            "api_secret": f"{prefix}API_SECRET",
+            "user_session": f"{prefix}USER_SESSION",
+            "auth_code": f"{prefix}AUTH_CODE",
+            "user_id": f"{prefix}USER_ID",
+            "device_id": f"{prefix}DEVICE_ID",
         }
         for slot, env_name in env_mapping.items():
             if slot not in target and os.environ.get(env_name, "").strip():

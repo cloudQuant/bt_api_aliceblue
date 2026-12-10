@@ -27,6 +27,7 @@ from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any, Self, TypeVar
+from urllib.parse import urlparse
 
 import httpx
 from bt_api_base.contracts.errors import (
@@ -73,7 +74,11 @@ from bt_api_aliceblue.direct_write_provider import (
     AliceBlueDirectWriteProvider,
     project_aliceblue_order_snapshot,
 )
-from bt_api_aliceblue.environment import AliceBlueEnvironment, parse_aliceblue_environment
+from bt_api_aliceblue.environment import (
+    AliceBlueEnvironment,
+    is_live_aliceblue_host,
+    parse_aliceblue_environment,
+)
 from bt_api_aliceblue.errors import (
     classify_aliceblue_error,
     is_aliceblue_empty_result,
@@ -144,11 +149,7 @@ class AliceBlueLiveRouteDriver(AliceBluePaperExecutionMixin):
             )
             self._environment = parse_aliceblue_environment(env_str)
 
-        if (
-            feed is not None
-            and feed.environment != self._environment
-            and not (self._environment == "paper" and feed.environment in {"sandbox", "paper"})
-        ):
+        if feed is not None and feed.environment != self._environment:
             raise ContractError(
                 f"[ALICEBLUE] Injected feed environment {feed.environment!r} conflicts with "
                 f"driver environment {self._environment!r}"
@@ -169,23 +170,23 @@ class AliceBlueLiveRouteDriver(AliceBluePaperExecutionMixin):
                 )
             self._active_backend = "venue_live"
         elif req_backend == "venue_sandbox":
-            if self._environment == "live":
+            if self._environment != "sandbox":
                 raise ContractError(
-                    "[ALICEBLUE] execution_backend='venue_sandbox' is forbidden on 'live'"
+                    f"[ALICEBLUE] execution_backend='venue_sandbox' requires "
+                    f"environment='sandbox', got {self._environment!r}"
                 )
             self._active_backend = "venue_sandbox"
         elif req_backend == "local_paper":
-            if self._environment == "live":
+            if self._environment != "paper":
                 raise ContractError(
-                    "[ALICEBLUE] execution_backend='local_paper' is forbidden on 'live'"
+                    f"[ALICEBLUE] execution_backend='local_paper' requires "
+                    f"environment='paper', got {self._environment!r}"
                 )
             self._active_backend = "local_paper"
         else:
             if self._environment == "live":
                 self._active_backend = "venue_live"
-            elif self._environment == "sandbox" or (
-                feed is not None and feed.environment == "sandbox"
-            ):
+            elif self._environment == "sandbox":
                 self._active_backend = "venue_sandbox"
             else:
                 self._active_backend = "local_paper"
@@ -210,11 +211,13 @@ class AliceBlueLiveRouteDriver(AliceBluePaperExecutionMixin):
             custom_ws = getattr(route_config, "custom_ws_url", None) or self._options.get(
                 "custom_ws_url"
             )
+            allow_env_opt = self._options.get("allow_env_credentials", "true").strip().lower()
+            allow_env_creds = is_remote and allow_env_opt not in {"0", "false", "no"}
             feed_kwargs: dict[str, Any] = {
                 "exchange_name": descriptor.route_key,
                 "asset_type": "STK",
                 "environment": feed_env,
-                "allow_env_credentials": is_remote,
+                "allow_env_credentials": allow_env_creds,
                 "custom_rest_url": custom_rest,
                 "custom_ws_url": custom_ws,
             }
@@ -227,13 +230,14 @@ class AliceBlueLiveRouteDriver(AliceBluePaperExecutionMixin):
             "true",
             "yes",
         }
-        uses_mock = isinstance(getattr(self._feed, "_sync_transport", None), httpx.MockTransport)
-        if (
-            self._write_enabled
-            and self._active_backend == "venue_live"
-            and not uses_mock
-            and not allow_prod_write
-        ):
+        sync_t = getattr(self._feed, "_sync_transport", None)
+        async_t = getattr(self._feed, "_async_transport", None)
+        uses_mock = isinstance(sync_t, httpx.MockTransport) and (
+            async_t is None or isinstance(async_t, httpx.MockTransport)
+        )
+        rest_host = urlparse(self._feed.get_environment_info()["rest_base_url"]).hostname or ""
+        targets_live = self._active_backend == "venue_live" or is_live_aliceblue_host(rest_host)
+        if self._write_enabled and targets_live and not uses_mock and not allow_prod_write:
             self._feed.disconnect()
             raise ContractError(
                 "[ALICEBLUE] Live writes require options['allow_production_write']='true'"

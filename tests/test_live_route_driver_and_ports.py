@@ -453,3 +453,90 @@ def test_l2_bt_api_discovery_and_session_integration() -> None:
         assert summary.venue_extensions["simulated"] is True
     finally:
         api.close()
+
+
+def test_bhs02_backend_isolation_write_fence_and_env_credential_scoping(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import httpx as _httpx
+
+    manifest = build_manifest()
+    desc = manifest.routes["ALICEBLUE___STK"]
+
+    # 1. Injecting a sandbox feed into a paper route MUST fail closed (never upgrade to remote HTTP)
+    sb_feed = AliceBlueRequestDataStock(
+        environment="sandbox",
+        custom_rest_url=SANDBOX_TEST_BASE_URL,
+        user_id=DEMO_USER_ID,
+        user_session=DEMO_USER_SESSION,
+        transport=build_aliceblue_mock_transport(),
+    )
+    try:
+        with pytest.raises(ContractError, match="conflicts with driver environment"):
+            AliceBlueLiveRouteDriver(
+                manifest=manifest,
+                descriptor=desc,
+                route_config=_StubRouteConfig(environment="paper"),
+                feed=sb_feed,
+            )
+    finally:
+        sb_feed.disconnect()
+
+    # 2. Live route with Mock sync_transport + real AsyncHTTPTransport still triggers write fence!
+    import asyncio
+
+    real_async_t = _httpx.AsyncHTTPTransport()
+    hybrid_feed = AliceBlueRequestDataStock(
+        environment="live",
+        user_id=DEMO_USER_ID,
+        user_session=DEMO_USER_SESSION,
+        transport=build_aliceblue_mock_transport(),
+        async_transport=real_async_t,
+    )
+    try:
+        with pytest.raises(ContractError, match="allow_production_write"):
+            AliceBlueLiveRouteDriver(
+                manifest=manifest,
+                descriptor=desc,
+                route_config=_StubRouteConfig(environment="live", write_enabled=True),
+                feed=hybrid_feed,
+            )
+    finally:
+        asyncio.run(hybrid_feed.aclose())
+        asyncio.run(real_async_t.aclose())
+
+    # 3. Ambient live ALICEBLUE_USER_SESSION MUST NOT leak into sandbox or paper feeds!
+    monkeypatch.setenv("ALICEBLUE_USER_SESSION", DEMO_USER_SESSION)
+    monkeypatch.setenv("ALICEBLUE_USER_ID", DEMO_USER_ID)
+
+    paper_feed = AliceBlueRequestDataStock(environment="paper", allow_env_credentials=True)
+    try:
+        assert paper_feed.has_credentials() is False
+    finally:
+        paper_feed.disconnect()
+
+    sandbox_feed = AliceBlueRequestDataStock(
+        environment="sandbox",
+        custom_rest_url=SANDBOX_TEST_BASE_URL,
+        allow_env_credentials=True,
+        transport=build_aliceblue_mock_transport(),
+    )
+    try:
+        assert sandbox_feed.has_credentials() is False
+    finally:
+        sandbox_feed.disconnect()
+
+    # Sandbox reads ONLY ALICEBLUE_SANDBOX_* when allow_env_credentials=True
+    monkeypatch.setenv("ALICEBLUE_SANDBOX_USER_SESSION", DEMO_USER_SESSION)
+    monkeypatch.setenv("ALICEBLUE_SANDBOX_USER_ID", DEMO_USER_ID)
+    sandbox_scoped = AliceBlueRequestDataStock(
+        environment="sandbox",
+        custom_rest_url=SANDBOX_TEST_BASE_URL,
+        allow_env_credentials=True,
+        transport=build_aliceblue_mock_transport(),
+    )
+    try:
+        assert sandbox_scoped.has_credentials() is True
+        assert sandbox_scoped.user_id == DEMO_USER_ID
+    finally:
+        sandbox_scoped.disconnect()
