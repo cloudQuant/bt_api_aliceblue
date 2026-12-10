@@ -306,3 +306,30 @@ class TestAliceBlueVenueContractSuite(BaseVenueContractSuite):
         ticker.freeze()
         assert acct.get_available_margin() == 245000.5
         assert ticker.extract_decimals_inr()["last_price"] is not None
+
+    def test_bhs10_ci_release_supply_chain_and_strict_mypy_contracts(self) -> None:
+        pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+        mypy_cfg = pyproject["tool"]["mypy"]
+        assert mypy_cfg["disallow_untyped_defs"] is True
+        assert mypy_cfg["no_implicit_optional"] is True
+        assert mypy_cfg["warn_redundant_casts"] is True
+        assert mypy_cfg["warn_unused_ignores"] is True
+        assert mypy_cfg["strict_equality"] is True
+
+        ci_text = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        assert "permissions:\n  contents: read" in ci_text
+        assert "persist-credentials: false" in ci_text
+        assert "dev" in ci_text
+        assert '"3.12"' in ci_text
+        assert "bt_api_base>=1.0.0,<2.0.0" in ci_text
+        assert "bt_api_base>=0.15,<1.0" not in ci_text
+        assert "ruff check src tests" in ci_text
+        assert "ruff format --check src tests" in ci_text
+        assert "mypy --config-file pyproject.toml src/bt_api_aliceblue tests" in ci_text
+        assert "-W error::ResourceWarning" in ci_text
+
+        rel_text = (REPO_ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+        assert "permissions:\n  contents: read" in rel_text
+        assert rel_text.count("persist-credentials: false") >= 4
+        assert "publish_target" in rel_text
+        assert "https://test.pypi.org/legacy/" in rel_text
