@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
 import fnmatch
 import json
 import math
@@ -32,7 +33,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
-from typing import Any
+from typing import Any, Self
 
 import httpx
 from bt_api_base.adapter.security import CredentialBinding
@@ -265,7 +266,7 @@ class AliceBlueRequestData(Feed, RestFeedMixin):
         max_read_retries = _validate_max_read_retries(raw_retries, field_name="max_read_retries")
 
         resolved_env = parse_aliceblue_environment(
-            str(raw_env) if raw_env is not None else None,
+            raw_env,
             paper=raw_paper,
         )
         if allow_env_credentials:
@@ -284,17 +285,11 @@ class AliceBlueRequestData(Feed, RestFeedMixin):
             self.asset_type = str(working_kwargs.get("asset_type") or "STK").strip().upper()
             self._params = AliceBlueExchangeDataStock(
                 paper=raw_paper,
-                environment=str(raw_env) if raw_env is not None else None,
-                custom_rest_url=str(custom_rest_url) if custom_rest_url is not None else None,
-                custom_ws_url=str(custom_ws_url) if custom_ws_url is not None else None,
-                custom_order_ws_url=(
-                    str(custom_order_ws_url) if custom_order_ws_url is not None else None
-                ),
-                custom_contract_master_url=(
-                    str(custom_contract_master_url)
-                    if custom_contract_master_url is not None
-                    else None
-                ),
+                environment=raw_env,
+                custom_rest_url=custom_rest_url,
+                custom_ws_url=custom_ws_url,
+                custom_order_ws_url=custom_order_ws_url,
+                custom_contract_master_url=custom_contract_master_url,
             )
             self._environment: AliceBlueEnvironment = self._params.environment
             self.paper: bool = self._params.paper
@@ -337,7 +332,10 @@ class AliceBlueRequestData(Feed, RestFeedMixin):
             )
             self._async_http_engine: AsyncHttpEngine | None = None
             self._async_contract_master_engine: AsyncHttpEngine | None = None
-            self._wire_local = threading.local()
+            self._bg_close_tasks: set[asyncio.Task[None]] = set()
+            self._wire_var: contextvars.ContextVar[WireEntryTracker | None] = (
+                contextvars.ContextVar(f"aliceblue_wire_tracker_{id(self)}", default=None)
+            )
             self._is_closed = False
             self._connected = True
         except BaseException:
@@ -489,7 +487,9 @@ class AliceBlueRequestData(Feed, RestFeedMixin):
                 running_loop = asyncio.get_running_loop()
             if running_loop is not None and running_loop.is_running():
                 for eng in engines:
-                    running_loop.create_task(eng.aclose())
+                    task = running_loop.create_task(eng.aclose())
+                    self._bg_close_tasks.add(task)
+                    task.add_done_callback(self._bg_close_tasks.discard)
             else:
 
                 async def _close_all() -> None:
@@ -515,7 +515,23 @@ class AliceBlueRequestData(Feed, RestFeedMixin):
             self._async_contract_master_engine = None
         for eng in engines:
             await eng.aclose()
+        if self._bg_close_tasks:
+            await asyncio.gather(*tuple(self._bg_close_tasks), return_exceptions=True)
         super().disconnect()
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
+        del exc_type, exc, tb
+        self.disconnect()
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(self, exc_type: object, exc: object, tb: object) -> None:
+        del exc_type, exc, tb
+        await self.aclose()
 
     def push_data_to_queue(self, data: Any) -> bool:
         """Push `data` to `self.data_queue` without blocking when bounded queues are full."""
@@ -569,15 +585,14 @@ class AliceBlueRequestData(Feed, RestFeedMixin):
     @contextlib.contextmanager
     def track_wire_entry(self) -> Iterator[WireEntryTracker]:
         tracker = WireEntryTracker(entered=False)
-        prev = getattr(self._wire_local, "tracker", None)
-        self._wire_local.tracker = tracker
+        token = self._wire_var.set(tracker)
         try:
             yield tracker
         finally:
-            self._wire_local.tracker = prev
+            self._wire_var.reset(token)
 
     def _mark_wire_entered(self) -> None:
-        tracker = getattr(self._wire_local, "tracker", None)
+        tracker = self._wire_var.get()
         if isinstance(tracker, WireEntryTracker):
             tracker.entered = True
 
@@ -865,6 +880,94 @@ class AliceBlueRequestData(Feed, RestFeedMixin):
             encoding = resp.encoding or "utf-8"
         return b"".join(chunks).decode(encoding, errors="replace")
 
+    @staticmethod
+    async def _read_bounded_async_stream_preview(
+        resp: httpx.Response, *, max_bytes: int = 512
+    ) -> str:
+        preview_chunks: list[bytes] = []
+        collected = 0
+        async for chunk in resp.aiter_bytes():
+            if not chunk:
+                continue
+            remaining = max_bytes - collected
+            if remaining <= 0:
+                break
+            take = chunk[:remaining]
+            preview_chunks.append(take)
+            collected += len(take)
+            if collected >= max_bytes:
+                break
+        encoding = resp.encoding or "utf-8"
+        return b"".join(preview_chunks).decode(encoding, errors="replace")
+
+    async def async_request_contract_master_csv(
+        self,
+        exchange: str,
+        *,
+        timeout_sec: float | None = None,
+    ) -> str:
+        """Asynchronously download Contract Master CSV with 32 MiB streaming safety limit."""
+        if self._is_closed:
+            raise ContractError("[ALICEBLUE] AliceBlueRequestData is already closed")
+        eff_timeout = (
+            _validate_timeout_sec(timeout_sec, field_name="timeout_sec")
+            if timeout_sec is not None
+            else self._timeout_sec
+        )
+        clean_exch = normalize_aliceblue_exchange(exchange)
+        path = normalize_aliceblue_request_path(
+            self._params.get_rest_path("get_contract_master_csv", exchange=clean_exch)
+        )
+        if self._rate_limiter is not None and not self._rate_limiter.acquire("GET", path):
+            raise UnifiedRateLimitError(
+                venue="ALICEBLUE",
+                message=f"Local RateLimiter rejected GET {path}",
+            )
+        headers = {
+            "Accept": "text/csv,application/json",
+            "User-Agent": self._user_agent,
+        }
+        client = self.async_contract_master_engine._get_client()
+        async with client.stream("GET", path, headers=headers, timeout=eff_timeout) as resp:
+            if resp.status_code == 429:
+                body_preview = redact_aliceblue_sensitive_data(
+                    await self._read_bounded_async_stream_preview(resp, max_bytes=512),
+                    self.credential_binding,
+                )
+                raise UnifiedRateLimitError(venue="ALICEBLUE", response=body_preview)
+            if resp.status_code != 200:
+                err_preview = redact_aliceblue_sensitive_data(
+                    await self._read_bounded_async_stream_preview(resp, max_bytes=256),
+                    self.credential_binding,
+                )
+                suffix = f": {err_preview}" if err_preview.strip() else ""
+                raise RequestFailedError(
+                    venue="ALICEBLUE",
+                    status_code=resp.status_code,
+                    message=(
+                        f"Contract Master CSV GET {path} failed with HTTP "
+                        f"{resp.status_code}{suffix}"
+                    ),
+                )
+            content_len_hdr = resp.headers.get("content-length", "").strip()
+            if content_len_hdr.isdigit() and int(content_len_hdr) > MAX_CONTRACT_MASTER_CSV_BYTES:
+                raise ContractError(
+                    f"[ALICEBLUE] Contract Master CSV {path} Content-Length "
+                    f"({content_len_hdr} bytes) exceeds {MAX_CONTRACT_MASTER_CSV_BYTES} byte limit"
+                )
+            chunks: list[bytes] = []
+            total_bytes = 0
+            async for chunk in resp.aiter_bytes():
+                total_bytes += len(chunk)
+                if total_bytes > MAX_CONTRACT_MASTER_CSV_BYTES:
+                    raise ContractError(
+                        f"[ALICEBLUE] Contract Master CSV {path} exceeded "
+                        f"{MAX_CONTRACT_MASTER_CSV_BYTES} byte streaming safety limit"
+                    )
+                chunks.append(chunk)
+            encoding = resp.encoding or "utf-8"
+        return b"".join(chunks).decode(encoding, errors="replace")
+
     # ------------------------------------------------------------------
     # Official SSO, Session Checksum Exchange & WebSocket Session Lifecycle
     # ------------------------------------------------------------------
@@ -967,9 +1070,42 @@ class AliceBlueRequestData(Feed, RestFeedMixin):
                 self._update_session_credentials(user_session=sess, user_id=cid)
         return resp
 
+    async def async_create_session(
+        self,
+        *,
+        user_id: str | None = None,
+        auth_code: str | None = None,
+        api_secret: str | None = None,
+    ) -> RequestData:
+        binding = self.credential_binding
+        uid = user_id or get_effective_user_id(binding)
+        acode = auth_code or str(binding.extra_secrets.get("auth_code") or "")
+        sec = api_secret or (binding.api_secret or "")
+        body = build_session_exchange_payload(
+            user_id=uid,
+            auth_code=acode,
+            api_secret=sec,
+        )
+        resp = await self.async_request(
+            "get_user_session",
+            body=body,
+            operation_kind="write",
+            include_authorization=False,
+        )
+        raw = resp.get_input_data()
+        if isinstance(raw, Mapping) and is_aliceblue_payload_success(raw):
+            sess = str(raw.get("userSession") or "").strip()
+            cid = str(raw.get("clientId") or uid).strip()
+            if sess:
+                self._update_session_credentials(user_session=sess, user_id=cid)
+        return resp
+
     def get_profile(self) -> RequestData:
         """Call official `GET /open-api/od/v1/profile`."""
         return self.request("get_profile", operation_kind="read")
+
+    async def async_get_profile(self) -> RequestData:
+        return await self.async_request("get_profile", operation_kind="read")
 
     def invalidate_ws_session(self, *, user_id: str | None = None) -> RequestData:
         """Call official `POST /open-api/od/v1/profile/invalidateWsSess`."""
@@ -977,6 +1113,16 @@ class AliceBlueRequestData(Feed, RestFeedMixin):
         if not uid:
             raise ContractError("[ALICEBLUE] userId is required for invalidateWsSess")
         return self.request(
+            "invalidate_ws_session",
+            body={"source": "API", "userId": uid},
+            operation_kind="write",
+        )
+
+    async def async_invalidate_ws_session(self, *, user_id: str | None = None) -> RequestData:
+        uid = validate_no_control_chars(str(user_id or self.user_id).strip(), field_name="userId")
+        if not uid:
+            raise ContractError("[ALICEBLUE] userId is required for invalidateWsSess")
+        return await self.async_request(
             "invalidate_ws_session",
             body={"source": "API", "userId": uid},
             operation_kind="write",
@@ -993,9 +1139,30 @@ class AliceBlueRequestData(Feed, RestFeedMixin):
             operation_kind="write",
         )
 
+    async def async_create_ws_session(self, *, user_id: str | None = None) -> RequestData:
+        uid = validate_no_control_chars(str(user_id or self.user_id).strip(), field_name="userId")
+        if not uid:
+            raise ContractError("[ALICEBLUE] userId is required for createWsSess")
+        return await self.async_request(
+            "create_ws_session",
+            body={"source": "API", "userId": uid},
+            operation_kind="write",
+        )
+
     def create_order_ws_token(self) -> RequestData:
         """Call official `GET /open-api/order-notify/ws/createWsToken`."""
         resp = self.request("create_order_ws_token", operation_kind="read")
+        raw = resp.get_input_data()
+        if isinstance(raw, Mapping) and is_aliceblue_payload_success(raw):
+            res = raw.get("result")
+            if isinstance(res, list) and res and isinstance(res[0], Mapping):
+                otok = str(res[0].get("orderToken") or "").strip()
+                if otok:
+                    self._update_session_credentials(order_token=otok)
+        return resp
+
+    async def async_create_order_ws_token(self) -> RequestData:
+        resp = await self.async_request("create_order_ws_token", operation_kind="read")
         raw = resp.get_input_data()
         if isinstance(raw, Mapping) and is_aliceblue_payload_success(raw):
             res = raw.get("result")

@@ -652,6 +652,10 @@ class AliceBlueRequestDataStock(AliceBlueRequestData):
         exch = normalize_aliceblue_exchange(exchange)
         return self.request_contract_master_csv(exch)
 
+    async def async_get_contract_master_csv(self, exchange: str = "NSE") -> str:
+        exch = normalize_aliceblue_exchange(exchange)
+        return await self.async_request_contract_master_csv(exch)
+
     def get_exchange_info(self, exchange: str = "NSE") -> RequestData:
         return self.get_contract_master_json(exchange)
 
@@ -744,23 +748,31 @@ class AliceBlueRequestDataStock(AliceBlueRequestData):
             raise ContractError(
                 f"[ALICEBLUE] {otype} order requires slTriggerPrice > 0 (EC951/EC960)"
             )
+        if otype == "SL":
+            if tx_type == "BUY" and trig_dec > px_dec:
+                raise ContractError(
+                    f"[ALICEBLUE] BUY SL trigger ({trig_dec}) > price ({px_dec}) (EC973)"
+                )
+            if tx_type == "SELL" and trig_dec < px_dec:
+                raise ContractError(
+                    f"[ALICEBLUE] SELL SL trigger ({trig_dec}) < price ({px_dec}) (EC974)"
+                )
 
         dev_id = validate_no_control_chars(
-            str(device_id if device_id is not None else self.device_id).strip(),
+            str(device_id if device_id is not None else self.device_id),
             field_name="deviceId",
-        )
+        ).strip()
         if not dev_id:
             raise ContractError("[ALICEBLUE] deviceId cannot be empty (EC082)")
         if len(dev_id) > ALICEBLUE_MAX_DEVICE_ID_LEN:
             raise ContractError("[ALICEBLUE] deviceId cannot exceed 98 characters (EC813)")
 
-        clean_algo = validate_no_control_chars(str(algo_id or "").strip(), field_name="algoId")
+        clean_algo = validate_no_control_chars(str(algo_id or ""), field_name="algoId").strip()
         if len(clean_algo) > ALICEBLUE_MAX_ALGO_ID_LEN:
             raise ContractError("[ALICEBLUE] algoId cannot exceed 12 characters (EC972)")
 
-        safe_tag = (
-            derive_aliceblue_order_tag(None, explicit_tag=order_tag) if order_tag.strip() else ""
-        )
+        raw_tag = validate_no_control_chars(str(order_tag or ""), field_name="orderTag")
+        safe_tag = derive_aliceblue_order_tag(None, explicit_tag=raw_tag) if raw_tag.strip() else ""
         if isinstance(trailing_sl_amount, bool):
             raise ContractError("[ALICEBLUE] trailingSlAmount must not be bool (EC967)")
         raw_trail = "" if trailing_sl_amount is None else str(trailing_sl_amount).strip()
@@ -952,9 +964,25 @@ class AliceBlueRequestDataStock(AliceBlueRequestData):
         qty_int = _require_positive_int(
             volume, field_name="volume", code="EC904", check_max_order_qty=True
         )
-        disc_qty = _require_non_negative_int(
-            kwargs.get("disclosed_quantity", 0), field_name="disclosedQuantity", code="EC981"
-        )
+        raw_disc = kwargs.pop("disclosed_quantity", 0)
+        disc_qty = _require_non_negative_int(raw_disc, field_name="disclosedQuantity", code="EC981")
+        raw_trig = kwargs.pop("sl_trigger_price", None)
+        alt_trig = kwargs.pop("trigger_price", None)
+        eff_trig = raw_trig if raw_trig is not None else (alt_trig if alt_trig is not None else 0)
+        sl_leg = kwargs.pop("sl_leg_price", 0)
+        tgt_leg = kwargs.pop("target_leg_price", 0)
+        trail_sl = kwargs.pop("trailing_sl_amount", "")
+        prod = str(kwargs.pop("product", "LONGTERM"))
+        comp = str(kwargs.pop("order_complexity", "REGULAR"))
+        val = str(kwargs.pop("validity", "DAY"))
+        mkt_prot = str(kwargs.pop("market_protection_percent", ""))
+        dev_id = kwargs.pop("device_id", None)
+        algo_id = str(kwargs.pop("algo_id", ""))
+        ord_tag = str(kwargs.pop("order_tag", ""))
+        if kwargs:
+            raise ContractError(
+                f"[ALICEBLUE] Unsupported make_order keyword arguments: {sorted(kwargs)}"
+            )
         coid_str = (
             None
             if client_order_id is None
@@ -966,18 +994,18 @@ class AliceBlueRequestDataStock(AliceBlueRequestData):
             "quantity": qty_int,
             "order_type": ab_type,
             "price": price if price is not None else 0,
-            "sl_trigger_price": kwargs.get("sl_trigger_price", kwargs.get("trigger_price", 0)),
-            "sl_leg_price": kwargs.get("sl_leg_price", 0),
-            "target_leg_price": kwargs.get("target_leg_price", 0),
-            "trailing_sl_amount": kwargs.get("trailing_sl_amount", ""),
-            "product": str(kwargs.get("product", "LONGTERM")),
-            "order_complexity": str(kwargs.get("order_complexity", "REGULAR")),
-            "validity": str(kwargs.get("validity", "DAY")),
+            "sl_trigger_price": eff_trig,
+            "sl_leg_price": sl_leg,
+            "target_leg_price": tgt_leg,
+            "trailing_sl_amount": trail_sl,
+            "product": prod,
+            "order_complexity": comp,
+            "validity": val,
             "disclosed_quantity": disc_qty,
-            "market_protection_percent": str(kwargs.get("market_protection_percent", "")),
-            "device_id": kwargs.get("device_id"),
-            "algo_id": str(kwargs.get("algo_id", "")),
-            "order_tag": str(kwargs.get("order_tag", "")),
+            "market_protection_percent": mkt_prot,
+            "device_id": dev_id,
+            "algo_id": algo_id,
+            "order_tag": ord_tag,
             "client_order_id": coid_str,
         }
 
@@ -1363,6 +1391,53 @@ class AliceBlueRequestDataStock(AliceBlueRequestData):
         del symbol, count, start_time, end_time, extra_data, kwargs
         return await self.async_get_trade_book()
 
+    def _build_check_order_margin_body(
+        self,
+        *,
+        symbol: str,
+        side: str,
+        quantity: int,
+        product: str = "INTRADAY",
+        order_complexity: str = "REGULAR",
+        order_type: str = "LIMIT",
+        price: Decimal | str | int | float = 0,
+        validity: str = "DAY",
+        sl_trigger_price: Decimal | str | int | float = 0,
+    ) -> dict[str, Any]:
+        exch, inst_id = parse_aliceblue_symbol(symbol)
+        tx_type = _require_transaction_type(side)
+        qty_int = _require_positive_int(
+            quantity, field_name="quantity", code="EC904", check_max_order_qty=True
+        )
+        prod = validate_no_control_chars(str(product), field_name="product").strip().upper()
+        if prod not in _VALID_PRODUCTS:
+            raise ContractError(f"[ALICEBLUE] Invalid product {product!r} (EC092)")
+        comp = (
+            validate_no_control_chars(str(order_complexity), field_name="orderComplexity")
+            .strip()
+            .upper()
+        )
+        if comp not in _VALID_COMPLEXITIES:
+            raise ContractError(f"[ALICEBLUE] Invalid orderComplexity {order_complexity!r} (EC091)")
+        otype = validate_no_control_chars(str(order_type), field_name="orderType").strip().upper()
+        if otype not in _VALID_ORDER_TYPES:
+            raise ContractError(f"[ALICEBLUE] Invalid orderType {order_type!r} (EC930)")
+        val = validate_no_control_chars(str(validity), field_name="validity").strip().upper()
+        if val not in {"DAY", "IOC"}:
+            raise ContractError(f"[ALICEBLUE] Invalid validity {validity!r} (EC932)")
+        return {
+            "exchange": exch,
+            "instrumentId": str(inst_id),
+            "transactionType": tx_type,
+            "quantity": qty_int,
+            "product": prod,
+            "orderComplexity": comp,
+            "orderType": otype,
+            "price": _to_json_number(to_decimal(price, default=None)),
+            "validity": val,
+            "slTriggerPrice": _to_json_number(to_decimal(sl_trigger_price, default=None)),
+        }
+
     def check_order_margin(
         self,
         *,
@@ -1377,44 +1452,57 @@ class AliceBlueRequestDataStock(AliceBlueRequestData):
         sl_trigger_price: Decimal | str | int | float = 0,
     ) -> RequestData:
         """Call official `POST /open-api/od/v1/orders/checkMargin` (read POST)."""
-        exch, inst_id = parse_aliceblue_symbol(symbol)
-        tx_type = _require_transaction_type(side)
-        qty_int = _require_positive_int(
-            quantity, field_name="quantity", code="EC904", check_max_order_qty=True
+        body = self._build_check_order_margin_body(
+            symbol=symbol,
+            side=side,
+            quantity=quantity,
+            product=product,
+            order_complexity=order_complexity,
+            order_type=order_type,
+            price=price,
+            validity=validity,
+            sl_trigger_price=sl_trigger_price,
         )
-        prod = validate_no_control_chars(str(product).strip().upper(), field_name="product")
-        if prod not in _VALID_PRODUCTS:
-            raise ContractError(f"[ALICEBLUE] Invalid product {product!r} (EC092)")
-        comp = validate_no_control_chars(
-            str(order_complexity).strip().upper(), field_name="orderComplexity"
-        )
-        if comp not in _VALID_COMPLEXITIES:
-            raise ContractError(f"[ALICEBLUE] Invalid orderComplexity {order_complexity!r} (EC091)")
-        otype = validate_no_control_chars(str(order_type).strip().upper(), field_name="orderType")
-        if otype not in _VALID_ORDER_TYPES:
-            raise ContractError(f"[ALICEBLUE] Invalid orderType {order_type!r} (EC930)")
-        val = validate_no_control_chars(str(validity).strip().upper(), field_name="validity")
-        if val not in {"DAY", "IOC"}:
-            raise ContractError(f"[ALICEBLUE] Invalid validity {validity!r} (EC932)")
-        body = {
-            "exchange": exch,
-            "instrumentId": str(inst_id),
-            "transactionType": tx_type,
-            "quantity": qty_int,
-            "product": prod,
-            "orderComplexity": comp,
-            "orderType": otype,
-            "price": _to_json_number(to_decimal(price, default=None)),
-            "validity": val,
-            "slTriggerPrice": _to_json_number(to_decimal(sl_trigger_price, default=None)),
-        }
         return self.request("check_order_margin", body=body, operation_kind="read")
+
+    async def async_check_order_margin(
+        self,
+        *,
+        symbol: str,
+        side: str,
+        quantity: int,
+        product: str = "INTRADAY",
+        order_complexity: str = "REGULAR",
+        order_type: str = "LIMIT",
+        price: Decimal | str | int | float = 0,
+        validity: str = "DAY",
+        sl_trigger_price: Decimal | str | int | float = 0,
+    ) -> RequestData:
+        body = self._build_check_order_margin_body(
+            symbol=symbol,
+            side=side,
+            quantity=quantity,
+            product=product,
+            order_complexity=order_complexity,
+            order_type=order_type,
+            price=price,
+            validity=validity,
+            sl_trigger_price=sl_trigger_price,
+        )
+        return await self.async_request("check_order_margin", body=body, operation_kind="read")
 
     def check_basket_margin(self, basket: Sequence[Mapping[str, Any]]) -> RequestData:
         """Call official `POST /open-api/od/v1/orders/basket/margin` (read POST)."""
         if not basket:
             raise ContractError("[ALICEBLUE] basket must not be empty")
         return self.request("check_basket_margin", body=list(basket), operation_kind="read")
+
+    async def async_check_basket_margin(self, basket: Sequence[Mapping[str, Any]]) -> RequestData:
+        if not basket:
+            raise ContractError("[ALICEBLUE] basket must not be empty")
+        return await self.async_request(
+            "check_basket_margin", body=list(basket), operation_kind="read"
+        )
 
     def exit_bracket_order(
         self,
@@ -1426,11 +1514,15 @@ class AliceBlueRequestDataStock(AliceBlueRequestData):
         if isinstance(broker_order_id, bool):
             raise ContractError("[ALICEBLUE] brokerOrderId must not be bool (EC945)")
         boid = validate_no_control_chars(
-            str(broker_order_id or "").strip(), field_name="brokerOrderId"
+            str(broker_order_id or ""), field_name="brokerOrderId"
+        ).strip()
+        comp = (
+            validate_no_control_chars(str(order_complexity or "BO"), field_name="orderComplexity")
+            .strip()
+            .upper()
         )
-        comp = validate_no_control_chars(
-            str(order_complexity or "BO").strip().upper(), field_name="orderComplexity"
-        )
+        if comp not in _VALID_COMPLEXITIES:
+            raise ContractError(f"[ALICEBLUE] Invalid orderComplexity {order_complexity!r} (EC091)")
         if not boid:
             raise ContractError("[ALICEBLUE] brokerOrderId is required for exit_bracket_order")
         return self.request(
@@ -1441,9 +1533,106 @@ class AliceBlueRequestDataStock(AliceBlueRequestData):
             normalize_func=self._normalize_orders,
         )
 
+    async def async_exit_bracket_order(
+        self,
+        broker_order_id: str,
+        *,
+        order_complexity: str = "BO",
+    ) -> RequestData:
+        if isinstance(broker_order_id, bool):
+            raise ContractError("[ALICEBLUE] brokerOrderId must not be bool (EC945)")
+        boid = validate_no_control_chars(
+            str(broker_order_id or ""), field_name="brokerOrderId"
+        ).strip()
+        comp = (
+            validate_no_control_chars(str(order_complexity or "BO"), field_name="orderComplexity")
+            .strip()
+            .upper()
+        )
+        if comp not in _VALID_COMPLEXITIES:
+            raise ContractError(f"[ALICEBLUE] Invalid orderComplexity {order_complexity!r} (EC091)")
+        if not boid:
+            raise ContractError("[ALICEBLUE] brokerOrderId is required for exit_bracket_order")
+        return await self.async_request(
+            "exit_bracket_order",
+            body=[{"brokerOrderId": boid, "orderComplexity": comp}],
+            operation_kind="write",
+            client_order_id=boid,
+            normalize_func=self._normalize_orders,
+        )
+
     # ------------------------------------------------------------------
     # GTT Order Endpoints (`/open-api/od/v1/orders/gtt/*`)
     # ------------------------------------------------------------------
+    @staticmethod
+    def _build_gtt_body(
+        *,
+        symbol: str,
+        trading_symbol: str,
+        quantity: int,
+        price: Decimal | str | int | float,
+        gtt_value: Decimal | str | int | float,
+        gtt_type: str = "LTP_A_O",
+        order_type: str = "LIMIT",
+        product: str = "LONGTERM",
+        order_complexity: str = "REGULAR",
+        validity: str = "GTT",
+        side: str | None = None,
+        broker_order_id: str | None = None,
+    ) -> tuple[str, dict[str, Any]]:
+        exch, inst_id = parse_aliceblue_symbol(symbol)
+        tsym = validate_no_control_chars(
+            str(trading_symbol or ""), field_name="tradingSymbol"
+        ).strip()
+        if not tsym:
+            raise ContractError("[ALICEBLUE] tradingSymbol is required for GTT order")
+        qty_int = _require_positive_int(
+            quantity, field_name="quantity", code="EC904", check_max_order_qty=True
+        )
+        otype = validate_no_control_chars(str(order_type), field_name="orderType").strip().upper()
+        if otype not in _VALID_ORDER_TYPES:
+            raise ContractError(f"[ALICEBLUE] Invalid GTT orderType {order_type!r} (EC930)")
+        prod = validate_no_control_chars(str(product), field_name="product").strip().upper()
+        if prod not in _VALID_PRODUCTS:
+            raise ContractError(f"[ALICEBLUE] Invalid GTT product {product!r} (EC092)")
+        comp = (
+            validate_no_control_chars(str(order_complexity), field_name="orderComplexity")
+            .strip()
+            .upper()
+        )
+        if comp not in _VALID_COMPLEXITIES:
+            raise ContractError(f"[ALICEBLUE] Invalid GTT orderComplexity {order_complexity!r}")
+        val = validate_no_control_chars(str(validity), field_name="validity").strip().upper()
+        if val not in _VALID_VALIDITIES:
+            raise ContractError(f"[ALICEBLUE] Invalid GTT validity {validity!r}")
+        gtype = validate_no_control_chars(str(gtt_type), field_name="gttType").strip().upper()
+        if not gtype:
+            raise ContractError("[ALICEBLUE] gttType must not be empty")
+        px_dec = to_decimal(price, default=None)
+        if px_dec <= Decimal("0"):
+            raise ContractError("[ALICEBLUE] GTT price must be > 0 (EC950/EC958)")
+        gtt_dec = to_decimal(gtt_value, default=None)
+        if gtt_dec <= Decimal("0"):
+            raise ContractError("[ALICEBLUE] gttValue must be > 0 (EC951/EC960)")
+        body: dict[str, Any] = {
+            "tradingSymbol": tsym,
+            "exchange": exch,
+            "orderType": otype,
+            "product": prod,
+            "validity": val,
+            "quantity": qty_int,
+            "price": _to_json_number(px_dec),
+            "orderComplexity": comp,
+            "instrumentId": str(inst_id),
+            "gttType": gtype,
+            "gttValue": str(gtt_dec),
+        }
+        if side is not None:
+            body["transactionType"] = _require_transaction_type(side)
+        if broker_order_id is not None:
+            body["brokerOrderId"] = broker_order_id
+        return f"{exch}:{inst_id}", body
+
     def place_gtt_order(
         self,
         *,
@@ -1460,38 +1649,59 @@ class AliceBlueRequestDataStock(AliceBlueRequestData):
         validity: str = "GTT",
     ) -> RequestData:
         """Call official `POST /open-api/od/v1/orders/gtt/execute` (single-attempt write)."""
-        exch, inst_id = parse_aliceblue_symbol(symbol)
-        tsym = validate_no_control_chars(
-            str(trading_symbol or "").strip(), field_name="tradingSymbol"
+        canon, body = self._build_gtt_body(
+            symbol=symbol,
+            trading_symbol=trading_symbol,
+            side=side,
+            quantity=quantity,
+            price=price,
+            gtt_value=gtt_value,
+            gtt_type=gtt_type,
+            order_type=order_type,
+            product=product,
+            order_complexity=order_complexity,
+            validity=validity,
         )
-        if not tsym:
-            raise ContractError("[ALICEBLUE] tradingSymbol is required for place_gtt_order")
-        tx_type = _require_transaction_type(side)
-        qty_int = _require_positive_int(
-            quantity, field_name="quantity", code="EC904", check_max_order_qty=True
-        )
-        body: dict[str, Any] = {
-            "tradingSymbol": tsym,
-            "exchange": exch,
-            "transactionType": tx_type,
-            "orderType": validate_no_control_chars(
-                order_type.strip().upper(), field_name="orderType"
-            ),
-            "product": validate_no_control_chars(product.strip().upper(), field_name="product"),
-            "validity": validate_no_control_chars(validity.strip().upper(), field_name="validity"),
-            "quantity": qty_int,
-            "price": _to_json_number(to_decimal(price, default=None)),
-            "orderComplexity": validate_no_control_chars(
-                order_complexity.strip().upper(), field_name="orderComplexity"
-            ),
-            "instrumentId": str(inst_id),
-            "gttType": validate_no_control_chars(gtt_type.strip().upper(), field_name="gttType"),
-            "gttValue": str(to_decimal(gtt_value, default=None)),
-        }
         return self.request(
             "place_gtt_order",
             body=body,
-            extra_data={"symbol_name": f"{exch}:{inst_id}"},
+            extra_data={"symbol_name": canon},
+            operation_kind="write",
+            normalize_func=self._normalize_orders,
+        )
+
+    async def async_place_gtt_order(
+        self,
+        *,
+        symbol: str,
+        trading_symbol: str,
+        side: str,
+        quantity: int,
+        price: Decimal | str | int | float,
+        gtt_value: Decimal | str | int | float,
+        gtt_type: str = "LTP_A_O",
+        order_type: str = "LIMIT",
+        product: str = "LONGTERM",
+        order_complexity: str = "REGULAR",
+        validity: str = "GTT",
+    ) -> RequestData:
+        canon, body = self._build_gtt_body(
+            symbol=symbol,
+            trading_symbol=trading_symbol,
+            side=side,
+            quantity=quantity,
+            price=price,
+            gtt_value=gtt_value,
+            gtt_type=gtt_type,
+            order_type=order_type,
+            product=product,
+            order_complexity=order_complexity,
+            validity=validity,
+        )
+        return await self.async_request(
+            "place_gtt_order",
+            body=body,
+            extra_data={"symbol_name": canon},
             operation_kind="write",
             normalize_func=self._normalize_orders,
         )
@@ -1499,6 +1709,13 @@ class AliceBlueRequestDataStock(AliceBlueRequestData):
     def get_gtt_order_book(self) -> RequestData:
         """Call official `GET /open-api/od/v1/orders/gtt/orderbook`."""
         return self.request(
+            "get_gtt_order_book",
+            operation_kind="read",
+            normalize_func=self._normalize_orders,
+        )
+
+    async def async_get_gtt_order_book(self) -> RequestData:
+        return await self.async_request(
             "get_gtt_order_book",
             operation_kind="read",
             normalize_func=self._normalize_orders,
@@ -1520,44 +1737,74 @@ class AliceBlueRequestDataStock(AliceBlueRequestData):
         validity: str = "GTT",
     ) -> RequestData:
         """Call official `POST /open-api/od/v1/orders/gtt/modify` (single-attempt write)."""
-        exch, inst_id = parse_aliceblue_symbol(symbol)
         if isinstance(broker_order_id, bool):
             raise ContractError("[ALICEBLUE] brokerOrderId must not be bool")
         boid = validate_no_control_chars(
-            str(broker_order_id or "").strip(), field_name="brokerOrderId"
-        )
+            str(broker_order_id or ""), field_name="brokerOrderId"
+        ).strip()
         if not boid:
             raise ContractError("[ALICEBLUE] brokerOrderId is required for modify_gtt_order")
-        tsym = validate_no_control_chars(
-            str(trading_symbol or "").strip(), field_name="tradingSymbol"
+        canon, body = self._build_gtt_body(
+            symbol=symbol,
+            trading_symbol=trading_symbol,
+            quantity=quantity,
+            price=price,
+            gtt_value=gtt_value,
+            gtt_type=gtt_type,
+            order_type=order_type,
+            product=product,
+            order_complexity=order_complexity,
+            validity=validity,
+            broker_order_id=boid,
         )
-        if not tsym:
-            raise ContractError("[ALICEBLUE] tradingSymbol is required for modify_gtt_order")
-        qty_int = _require_positive_int(
-            quantity, field_name="quantity", code="EC904", check_max_order_qty=True
-        )
-        body: dict[str, Any] = {
-            "tradingSymbol": tsym,
-            "exchange": exch,
-            "orderType": validate_no_control_chars(
-                order_type.strip().upper(), field_name="orderType"
-            ),
-            "product": validate_no_control_chars(product.strip().upper(), field_name="product"),
-            "validity": validate_no_control_chars(validity.strip().upper(), field_name="validity"),
-            "quantity": qty_int,
-            "price": _to_json_number(to_decimal(price, default=None)),
-            "orderComplexity": validate_no_control_chars(
-                order_complexity.strip().upper(), field_name="orderComplexity"
-            ),
-            "instrumentId": str(inst_id),
-            "gttType": validate_no_control_chars(gtt_type.strip().upper(), field_name="gttType"),
-            "gttValue": str(to_decimal(gtt_value, default=None)),
-            "brokerOrderId": boid,
-        }
         return self.request(
             "modify_gtt_order",
             body=body,
-            extra_data={"symbol_name": f"{exch}:{inst_id}"},
+            extra_data={"symbol_name": canon},
+            operation_kind="write",
+            client_order_id=boid,
+            normalize_func=self._normalize_orders,
+        )
+
+    async def async_modify_gtt_order(
+        self,
+        *,
+        broker_order_id: str,
+        symbol: str,
+        trading_symbol: str,
+        quantity: int,
+        price: Decimal | str | int | float,
+        gtt_value: Decimal | str | int | float,
+        gtt_type: str = "LTP_A_O",
+        order_type: str = "LIMIT",
+        product: str = "LONGTERM",
+        order_complexity: str = "REGULAR",
+        validity: str = "GTT",
+    ) -> RequestData:
+        if isinstance(broker_order_id, bool):
+            raise ContractError("[ALICEBLUE] brokerOrderId must not be bool")
+        boid = validate_no_control_chars(
+            str(broker_order_id or ""), field_name="brokerOrderId"
+        ).strip()
+        if not boid:
+            raise ContractError("[ALICEBLUE] brokerOrderId is required for modify_gtt_order")
+        canon, body = self._build_gtt_body(
+            symbol=symbol,
+            trading_symbol=trading_symbol,
+            quantity=quantity,
+            price=price,
+            gtt_value=gtt_value,
+            gtt_type=gtt_type,
+            order_type=order_type,
+            product=product,
+            order_complexity=order_complexity,
+            validity=validity,
+            broker_order_id=boid,
+        )
+        return await self.async_request(
+            "modify_gtt_order",
+            body=body,
+            extra_data={"symbol_name": canon},
             operation_kind="write",
             client_order_id=boid,
             normalize_func=self._normalize_orders,
@@ -1568,11 +1815,27 @@ class AliceBlueRequestDataStock(AliceBlueRequestData):
         if isinstance(broker_order_id, bool):
             raise ContractError("[ALICEBLUE] brokerOrderId must not be bool")
         boid = validate_no_control_chars(
-            str(broker_order_id or "").strip(), field_name="brokerOrderId"
-        )
+            str(broker_order_id or ""), field_name="brokerOrderId"
+        ).strip()
         if not boid:
             raise ContractError("[ALICEBLUE] brokerOrderId is required for cancel_gtt_order")
         return self.request(
+            "cancel_gtt_order",
+            body={"brokerOrderId": boid},
+            operation_kind="write",
+            client_order_id=boid,
+            normalize_func=self._normalize_orders,
+        )
+
+    async def async_cancel_gtt_order(self, broker_order_id: str) -> RequestData:
+        if isinstance(broker_order_id, bool):
+            raise ContractError("[ALICEBLUE] brokerOrderId must not be bool")
+        boid = validate_no_control_chars(
+            str(broker_order_id or ""), field_name="brokerOrderId"
+        ).strip()
+        if not boid:
+            raise ContractError("[ALICEBLUE] brokerOrderId is required for cancel_gtt_order")
+        return await self.async_request(
             "cancel_gtt_order",
             body={"brokerOrderId": boid},
             operation_kind="write",
@@ -1637,7 +1900,7 @@ class AliceBlueRequestDataStock(AliceBlueRequestData):
         del symbol, extra_data, kwargs
         return await self.async_get_positions()
 
-    def square_off_position(
+    def _build_square_off_item(
         self,
         *,
         symbol: str,
@@ -1647,26 +1910,34 @@ class AliceBlueRequestDataStock(AliceBlueRequestData):
         product: str = "LONGTERM",
         order_type: str = "MKT",
         price: Decimal | str | int | float = 0,
-    ) -> RequestData:
-        """Call official `POST /open-api/od/v1/orders/positions/sqroff` (JSON Array `[{...}]`)."""
+    ) -> tuple[str, dict[str, str]]:
         exch, inst_id = parse_aliceblue_symbol(symbol)
-        tsym = validate_no_control_chars(str(trading_symbol or "").strip(), field_name="symbol")
+        tsym = validate_no_control_chars(str(trading_symbol or ""), field_name="symbol").strip()
         if not tsym:
             raise ContractError("[ALICEBLUE] trading_symbol is required for square_off_position")
         tx_type = _require_transaction_type(side)
         qty_int = _require_positive_int(
             quantity, field_name="quantity", code="EC904", check_max_order_qty=True
         )
+        prod = validate_no_control_chars(str(product), field_name="product").strip().upper()
+        if prod not in _VALID_PRODUCTS:
+            raise ContractError(f"[ALICEBLUE] Invalid product {product!r} (EC092)")
+        otype = validate_no_control_chars(str(order_type), field_name="orderType").strip().upper()
+        if otype not in {"MKT", "MARKET", "LIMIT", "L"}:
+            raise ContractError(f"[ALICEBLUE] Invalid square_off orderType {order_type!r}")
+        px_dec = to_decimal(price, default=None)
+        if px_dec < Decimal("0"):
+            raise ContractError("[ALICEBLUE] square_off price cannot be negative (EC958)")
+        if otype in {"LIMIT", "L"} and px_dec <= Decimal("0"):
+            raise ContractError("[ALICEBLUE] LIMIT square_off requires price > 0 (EC958)")
         item = {
             "exchange": exch,
             "symbol": tsym,
             "quantity": str(qty_int),
-            "price": str(to_decimal(price, default=None)),
-            "product": validate_no_control_chars(product.strip().upper(), field_name="product"),
+            "price": str(px_dec),
+            "product": prod,
             "transactionType": tx_type,
-            "orderType": validate_no_control_chars(
-                order_type.strip().upper(), field_name="orderType"
-            ),
+            "orderType": otype,
             "triggerPrice": "",
             "ret": "DAY",
             "disclosedQuantity": "",
@@ -1679,13 +1950,107 @@ class AliceBlueRequestDataStock(AliceBlueRequestData):
             "instrumentId": str(inst_id),
             "deviceNumber": self.device_id,
         }
+        return f"{exch}:{inst_id}", item
+
+    def square_off_position(
+        self,
+        *,
+        symbol: str,
+        trading_symbol: str,
+        quantity: int,
+        side: str,
+        product: str = "LONGTERM",
+        order_type: str = "MKT",
+        price: Decimal | str | int | float = 0,
+    ) -> RequestData:
+        """Call official `POST /open-api/od/v1/orders/positions/sqroff` (JSON Array `[{...}]`)."""
+        canon, item = self._build_square_off_item(
+            symbol=symbol,
+            trading_symbol=trading_symbol,
+            quantity=quantity,
+            side=side,
+            product=product,
+            order_type=order_type,
+            price=price,
+        )
         return self.request(
             "square_off_position",
             body=[item],
-            extra_data={"symbol_name": f"{exch}:{inst_id}"},
+            extra_data={"symbol_name": canon},
             operation_kind="write",
             normalize_func=self._normalize_orders,
         )
+
+    async def async_square_off_position(
+        self,
+        *,
+        symbol: str,
+        trading_symbol: str,
+        quantity: int,
+        side: str,
+        product: str = "LONGTERM",
+        order_type: str = "MKT",
+        price: Decimal | str | int | float = 0,
+    ) -> RequestData:
+        canon, item = self._build_square_off_item(
+            symbol=symbol,
+            trading_symbol=trading_symbol,
+            quantity=quantity,
+            side=side,
+            product=product,
+            order_type=order_type,
+            price=price,
+        )
+        return await self.async_request(
+            "square_off_position",
+            body=[item],
+            extra_data={"symbol_name": canon},
+            operation_kind="write",
+            normalize_func=self._normalize_orders,
+        )
+
+    @staticmethod
+    def _build_convert_position_body(
+        *,
+        exchange: str,
+        trading_symbol: str,
+        side: str,
+        quantity: int,
+        prev_product: str,
+        product: str,
+        validity: str = "DAY",
+    ) -> dict[str, str]:
+        exch = normalize_aliceblue_exchange(exchange)
+        tsym = validate_no_control_chars(
+            str(trading_symbol or ""), field_name="tradingSymbol"
+        ).strip()
+        if not tsym:
+            raise ContractError("[ALICEBLUE] trading_symbol is required for convert_position")
+        tx_type = _require_transaction_type(side)
+        qty_int = _require_positive_int(
+            quantity, field_name="quantity", code="EC904", check_max_order_qty=True
+        )
+        prev_p = (
+            validate_no_control_chars(str(prev_product), field_name="prevProduct").strip().upper()
+        )
+        new_p = validate_no_control_chars(str(product), field_name="product").strip().upper()
+        if prev_p not in _VALID_PRODUCTS or new_p not in _VALID_PRODUCTS:
+            raise ContractError("[ALICEBLUE] Invalid product for convert_position (EC092)")
+        if prev_p == new_p:
+            raise ContractError("[ALICEBLUE] prev_product and product must differ")
+        val = validate_no_control_chars(str(validity), field_name="validity").strip().upper()
+        if val not in {"DAY", "IOC"}:
+            raise ContractError(f"[ALICEBLUE] Invalid validity {validity!r} (EC932)")
+        return {
+            "exchange": exch,
+            "validity": val,
+            "prevProduct": prev_p,
+            "product": new_p,
+            "quantity": str(qty_int),
+            "tradingSymbol": tsym,
+            "transactionType": tx_type,
+            "orderSource": "API",
+        }
 
     def convert_position(
         self,
@@ -1699,29 +2064,38 @@ class AliceBlueRequestDataStock(AliceBlueRequestData):
         validity: str = "DAY",
     ) -> RequestData:
         """Call official `POST /open-api/od/v1/conversion` (single-attempt write)."""
-        exch = normalize_aliceblue_exchange(exchange)
-        tsym = validate_no_control_chars(
-            str(trading_symbol or "").strip(), field_name="tradingSymbol"
+        body = self._build_convert_position_body(
+            exchange=exchange,
+            trading_symbol=trading_symbol,
+            side=side,
+            quantity=quantity,
+            prev_product=prev_product,
+            product=product,
+            validity=validity,
         )
-        if not tsym:
-            raise ContractError("[ALICEBLUE] trading_symbol is required for convert_position")
-        tx_type = _require_transaction_type(side)
-        qty_int = _require_positive_int(
-            quantity, field_name="quantity", code="EC904", check_max_order_qty=True
-        )
-        body = {
-            "exchange": exch,
-            "validity": validate_no_control_chars(validity.strip().upper(), field_name="validity"),
-            "prevProduct": validate_no_control_chars(
-                prev_product.strip().upper(), field_name="prevProduct"
-            ),
-            "product": validate_no_control_chars(product.strip().upper(), field_name="product"),
-            "quantity": str(qty_int),
-            "tradingSymbol": tsym,
-            "transactionType": tx_type,
-            "orderSource": "API",
-        }
         return self.request("convert_position", body=body, operation_kind="write")
+
+    async def async_convert_position(
+        self,
+        *,
+        exchange: str,
+        trading_symbol: str,
+        side: str,
+        quantity: int,
+        prev_product: str,
+        product: str,
+        validity: str = "DAY",
+    ) -> RequestData:
+        body = self._build_convert_position_body(
+            exchange=exchange,
+            trading_symbol=trading_symbol,
+            side=side,
+            quantity=quantity,
+            prev_product=prev_product,
+            product=product,
+            validity=validity,
+        )
+        return await self.async_request("convert_position", body=body, operation_kind="write")
 
     def get_limits(self) -> RequestData:
         """Call official `GET /open-api/od/v1/limits`."""
@@ -1774,7 +2148,7 @@ class AliceBlueRequestDataStock(AliceBlueRequestData):
 
     def get_option_underlyings(self, exch: str = "nse_fo") -> RequestData:
         """Call official `POST /obrest/optionChain/getUnderlying`."""
-        clean_exch = validate_no_control_chars(str(exch or "").strip().lower(), field_name="exch")
+        clean_exch = validate_no_control_chars(str(exch or ""), field_name="exch").strip().lower()
         if clean_exch not in _VALID_OPTION_EXCHANGES:
             raise ContractError(
                 f"[ALICEBLUE] Option chain exch must be one of {sorted(_VALID_OPTION_EXCHANGES)}"
@@ -1783,15 +2157,27 @@ class AliceBlueRequestDataStock(AliceBlueRequestData):
             "get_option_underlyings", body={"exch": clean_exch}, operation_kind="read"
         )
 
-    def get_option_expiries(self, underlying: str, *, exch: str = "nse_fo") -> RequestData:
-        """Call official `POST /obrest/optionChain/getUnderlyingExp`."""
-        clean_exch = validate_no_control_chars(str(exch or "").strip().lower(), field_name="exch")
+    async def async_get_option_underlyings(self, exch: str = "nse_fo") -> RequestData:
+        clean_exch = validate_no_control_chars(str(exch or ""), field_name="exch").strip().lower()
         if clean_exch not in _VALID_OPTION_EXCHANGES:
             raise ContractError(
                 f"[ALICEBLUE] Option chain exch must be one of {sorted(_VALID_OPTION_EXCHANGES)}"
             )
-        und = validate_no_control_chars(
-            str(underlying or "").strip().upper(), field_name="underlying"
+        return await self.async_request(
+            "get_option_underlyings", body={"exch": clean_exch}, operation_kind="read"
+        )
+
+    def get_option_expiries(self, underlying: str, *, exch: str = "nse_fo") -> RequestData:
+        """Call official `POST /obrest/optionChain/getUnderlyingExp`."""
+        clean_exch = validate_no_control_chars(str(exch or ""), field_name="exch").strip().lower()
+        if clean_exch not in _VALID_OPTION_EXCHANGES:
+            raise ContractError(
+                f"[ALICEBLUE] Option chain exch must be one of {sorted(_VALID_OPTION_EXCHANGES)}"
+            )
+        und = (
+            validate_no_control_chars(str(underlying or ""), field_name="underlying")
+            .strip()
+            .upper()
         )
         if not und:
             raise ContractError("[ALICEBLUE] underlying must not be empty")
@@ -1800,6 +2186,60 @@ class AliceBlueRequestDataStock(AliceBlueRequestData):
             body={"underlying": und, "exch": clean_exch},
             operation_kind="read",
         )
+
+    async def async_get_option_expiries(
+        self, underlying: str, *, exch: str = "nse_fo"
+    ) -> RequestData:
+        clean_exch = validate_no_control_chars(str(exch or ""), field_name="exch").strip().lower()
+        if clean_exch not in _VALID_OPTION_EXCHANGES:
+            raise ContractError(
+                f"[ALICEBLUE] Option chain exch must be one of {sorted(_VALID_OPTION_EXCHANGES)}"
+            )
+        und = (
+            validate_no_control_chars(str(underlying or ""), field_name="underlying")
+            .strip()
+            .upper()
+        )
+        if not und:
+            raise ContractError("[ALICEBLUE] underlying must not be empty")
+        return await self.async_request(
+            "get_option_expiries",
+            body={"underlying": und, "exch": clean_exch},
+            operation_kind="read",
+        )
+
+    @staticmethod
+    def _build_option_chain_body(
+        underlying: str,
+        expiry: str,
+        *,
+        interval: int = 10,
+        exch: str = "nse_fo",
+    ) -> dict[str, Any]:
+        clean_exch = validate_no_control_chars(str(exch or ""), field_name="exch").strip().lower()
+        if clean_exch not in _VALID_OPTION_EXCHANGES:
+            raise ContractError(
+                f"[ALICEBLUE] Option chain exch must be one of {sorted(_VALID_OPTION_EXCHANGES)}"
+            )
+        intv = _require_positive_int(interval, field_name="interval")
+        if intv not in {5, 10, 15, 20, 25}:
+            raise ContractError(
+                "[ALICEBLUE] Option chain interval must be one of {5, 10, 15, 20, 25}"
+            )
+        und = (
+            validate_no_control_chars(str(underlying or ""), field_name="underlying")
+            .strip()
+            .upper()
+        )
+        exp = validate_no_control_chars(str(expiry or ""), field_name="expiry").strip().upper()
+        if not und or not exp:
+            raise ContractError("[ALICEBLUE] underlying and expiry must not be empty")
+        return {
+            "underlying": und,
+            "expiry": exp,
+            "interval": intv,
+            "exch": clean_exch,
+        }
 
     def get_option_chain(
         self,
@@ -1810,26 +2250,16 @@ class AliceBlueRequestDataStock(AliceBlueRequestData):
         exch: str = "nse_fo",
     ) -> RequestData:
         """Call official `POST /obrest/optionChain/getOptionChain`."""
-        clean_exch = validate_no_control_chars(str(exch or "").strip().lower(), field_name="exch")
-        if clean_exch not in _VALID_OPTION_EXCHANGES:
-            raise ContractError(
-                f"[ALICEBLUE] Option chain exch must be one of {sorted(_VALID_OPTION_EXCHANGES)}"
-            )
-        intv = _require_positive_int(interval, field_name="interval")
-        if intv not in {5, 10, 15, 20, 25}:
-            raise ContractError(
-                "[ALICEBLUE] Option chain interval must be one of {5, 10, 15, 20, 25}"
-            )
-        und = validate_no_control_chars(
-            str(underlying or "").strip().upper(), field_name="underlying"
-        )
-        exp = validate_no_control_chars(str(expiry or "").strip().upper(), field_name="expiry")
-        if not und or not exp:
-            raise ContractError("[ALICEBLUE] underlying and expiry must not be empty")
-        body = {
-            "underlying": und,
-            "expiry": exp,
-            "interval": intv,
-            "exch": clean_exch,
-        }
+        body = self._build_option_chain_body(underlying, expiry, interval=interval, exch=exch)
         return self.request("get_option_chain", body=body, operation_kind="read")
+
+    async def async_get_option_chain(
+        self,
+        underlying: str,
+        expiry: str,
+        *,
+        interval: int = 10,
+        exch: str = "nse_fo",
+    ) -> RequestData:
+        body = self._build_option_chain_body(underlying, expiry, interval=interval, exch=exch)
+        return await self.async_request("get_option_chain", body=body, operation_kind="read")

@@ -689,3 +689,186 @@ def test_ocr05_frozen_normalized_containers_multi_ohlc_and_full_async_parity() -
     finally:
         if not feed.is_closed:
             feed.disconnect()
+
+
+def test_ocr03_04_contextvar_tracker_ctx_mgr_ec973_kwargs_and_31_async_parity() -> None:
+    sync_transport = build_aliceblue_mock_transport()
+
+    async def _async_mock(request: httpx.Request) -> httpx.Response:
+        await asyncio.sleep(0.005)
+        return sync_transport.handle_request(request)
+
+    # 1. Sync context manager closes feed deterministically
+    with AliceBlueRequestDataStock(
+        environment="sandbox",
+        custom_rest_url=SANDBOX_TEST_BASE_URL,
+        user_id=DEMO_USER_ID,
+        user_session=DEMO_USER_SESSION,
+        transport=sync_transport,
+    ) as sync_feed:
+        # EC973 / EC974 SL trigger vs limit price direction guards
+        with pytest.raises(ContractError, match="EC973"):
+            sync_feed.place_order(
+                symbol="NSE:22",
+                side="BUY",
+                quantity=10,
+                order_type="SL",
+                price="1350.00",
+                sl_trigger_price="1355.00",
+            )
+        with pytest.raises(ContractError, match="EC974"):
+            sync_feed.place_order(
+                symbol="NSE:22",
+                side="SELL",
+                quantity=10,
+                order_type="SL",
+                price="1355.00",
+                sl_trigger_price="1350.00",
+            )
+
+        # Unknown/typo kwargs in make_order rejected fail-closed (never silently ignored!)
+        with pytest.raises(ContractError, match="Unsupported make_order keyword arguments"):
+            sync_feed.make_order("NSE:22", 10, 1350.0, "buy-limit", prcie=1355.0)
+
+        # GTT & position conversion parameter guards
+        with pytest.raises(ContractError, match="EC950/EC958"):
+            sync_feed.place_gtt_order(
+                symbol="NSE:22",
+                trading_symbol="ACC-EQ",
+                side="BUY",
+                quantity=10,
+                price=0,
+                gtt_value=1295,
+            )
+        with pytest.raises(ContractError, match="EC951/EC960"):
+            sync_feed.place_gtt_order(
+                symbol="NSE:22",
+                trading_symbol="ACC-EQ",
+                side="BUY",
+                quantity=10,
+                price=1300,
+                gtt_value=-5,
+            )
+        with pytest.raises(ContractError, match="must differ"):
+            sync_feed.convert_position(
+                exchange="NSE",
+                trading_symbol="IDEA-EQ",
+                side="BUY",
+                quantity=10,
+                prev_product="LONGTERM",
+                product="LONGTERM",
+            )
+    assert sync_feed.is_closed is True
+
+    # 2. Async context manager, coroutine-isolated ContextVar WireEntryTracker, & 31-endpoint parity
+    async def _run_async_suite() -> None:
+        async with AliceBlueRequestDataStock(
+            environment="sandbox",
+            custom_rest_url=SANDBOX_TEST_BASE_URL,
+            custom_contract_master_url=SANDBOX_TEST_BASE_URL,
+            api_key=DEMO_APP_CODE,
+            api_secret=DEMO_API_SECRET,
+            user_id=DEMO_USER_ID,
+            auth_code=DEMO_AUTH_CODE,
+            user_session="",
+            transport=sync_transport,
+            async_transport=httpx.MockTransport(_async_mock),
+        ) as afeed:
+            # Coroutine A fails pre-wire (invalid order_type) while Coroutine B enters wire
+            async def _coro_prewire_fail() -> bool:
+                with afeed.track_wire_entry() as tr:
+                    await asyncio.sleep(0.01)
+                    with pytest.raises(ContractError):
+                        await afeed.async_place_order(
+                            symbol="NSE:22",
+                            side="BUY",
+                            quantity=10,
+                            order_type="INVALID_OTYPE",
+                            price=1350,
+                        )
+                    return tr.entered
+
+            async def _coro_wire_enter() -> bool:
+                with afeed.track_wire_entry() as tr:
+                    sess = await afeed.async_create_session()
+                    assert sess.get_input_data()["stat"] == "Ok"
+                    return tr.entered
+
+            entered_a, entered_b = await asyncio.gather(_coro_prewire_fail(), _coro_wire_enter())
+            assert entered_a is False
+            assert entered_b is True
+
+            # Verify all newly added async endpoints work end-to-end
+            assert (await afeed.async_get_profile()).get_input_data()["status"] == "Ok"
+            assert (await afeed.async_invalidate_ws_session()).get_input_data()["status"] == "Ok"
+            assert (await afeed.async_create_ws_session()).get_input_data()["status"] == "Ok"
+            assert (await afeed.async_create_order_ws_token()).get_input_data()["status"] == "Ok"
+            assert (
+                await afeed.async_check_order_margin(
+                    symbol="NSE:22", side="BUY", quantity=10, price="1350"
+                )
+            ).get_input_data()["status"] == "Ok"
+            assert (
+                await afeed.async_check_basket_margin([{"exchange": "NSE", "instrumentId": "22"}])
+            ).get_input_data()["status"] == "Ok"
+            assert (await afeed.async_exit_bracket_order("26081900044170")).get_input_data()[
+                "status"
+            ] == "Ok"
+            assert (
+                await afeed.async_place_gtt_order(
+                    symbol="NSE:22",
+                    trading_symbol="ACC-EQ",
+                    side="BUY",
+                    quantity=10,
+                    price="1300",
+                    gtt_value="1295",
+                )
+            ).get_input_data()["status"] == "Ok"
+            assert len((await afeed.async_get_gtt_order_book()).get_data()) == 1
+            assert (
+                await afeed.async_modify_gtt_order(
+                    broker_order_id="GTT260819001",
+                    symbol="NSE:22",
+                    trading_symbol="ACC-EQ",
+                    quantity=15,
+                    price="1305",
+                    gtt_value="1300",
+                )
+            ).get_input_data()["status"] == "Ok"
+            assert (await afeed.async_cancel_gtt_order("GTT260819001")).get_input_data()[
+                "status"
+            ] == "Ok"
+            assert (
+                await afeed.async_square_off_position(
+                    symbol="NSE:14366",
+                    trading_symbol="IDEA-EQ",
+                    quantity=50,
+                    side="SELL",
+                )
+            ).get_input_data()["status"] == "Ok"
+            assert (
+                await afeed.async_convert_position(
+                    exchange="NSE",
+                    trading_symbol="IDEA-EQ",
+                    side="BUY",
+                    quantity=50,
+                    prev_product="INTRADAY",
+                    product="LONGTERM",
+                )
+            ).get_input_data()["status"] == "Ok"
+            assert (
+                "NIFTY"
+                in (await afeed.async_get_option_underlyings("nse_fo")).get_input_data()["result"]
+            )
+            assert (
+                "25AUG26"
+                in (await afeed.async_get_option_expiries("NIFTY")).get_input_data()["result"]
+            )
+            assert (await afeed.async_get_option_chain("NIFTY", "25AUG26")).get_input_data()[
+                "status"
+            ] == "Ok"
+            csv_async = await afeed.async_get_contract_master_csv("NSE")
+            assert "ACC-EQ" in csv_async
+        assert afeed.is_closed is True
+
+    asyncio.run(_run_async_suite())
