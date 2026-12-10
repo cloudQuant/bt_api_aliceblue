@@ -22,6 +22,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import math
 import re
 from collections.abc import Mapping
 from datetime import UTC, datetime, time, timedelta
@@ -44,6 +45,8 @@ from bt_api_aliceblue.environment import (
 
 _IST = ZoneInfo("Asia/Kolkata")
 _CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
+_MAX_VALID_JWT_EXP_SEC = 32_503_680_000.0  # 3000-01-01T00:00:00Z upper sanity ceiling
+_EPOCH_ZERO_UTC = datetime(1970, 1, 1, tzinfo=UTC)
 
 DEFAULT_USER_AGENT = "bt_api_aliceblue/1.0.0"
 
@@ -91,10 +94,20 @@ __all__ = [
 
 
 def validate_no_control_chars(value: str, *, field_name: str) -> str:
-    """Reject CR/LF/NUL/control characters to prevent HTTP header or path injection."""
+    """Reject CR/LF/NUL/TAB/control characters (must be called BEFORE `.strip()`)."""
     if _CONTROL_CHAR_RE.search(value):
         raise ContractError(f"[ALICEBLUE] {field_name} contains illegal control characters")
     return value
+
+
+def _clean_checked_str(raw: object, *, field_name: str) -> str:
+    """Validate raw string for control characters BEFORE stripping outer spaces."""
+    if raw is None:
+        return ""
+    if isinstance(raw, bool):
+        raise ContractError(f"[ALICEBLUE] {field_name} must be a string, got bool")
+    text = validate_no_control_chars(str(raw), field_name=field_name)
+    return text.strip()
 
 
 def resolve_base_url(
@@ -117,14 +130,13 @@ def get_effective_user_session(binding: CredentialBinding | None) -> str:
     """Extract normalized raw `userSession` token (stripping any leading `'Bearer '` prefix)."""
     if binding is None:
         return ""
-    raw = str(binding.extra_secrets.get("user_session") or "").strip()
+    raw = _clean_checked_str(binding.extra_secrets.get("user_session"), field_name="user_session")
     if not raw:
         return ""
     if raw.lower().startswith("bearer "):
         raw = raw[7:].strip()
-    validate_no_control_chars(raw, field_name="user_session")
     # Guard against legacy space-separated `<username> <session_id>` accidental injection
-    if " " in raw:
+    if not raw or any(ch.isspace() for ch in raw):
         raise ContractError(
             "[ALICEBLUE] user_session must be a single Bearer token/JWT without spaces "
             "(legacy 'Bearer <username> <session_id>' format is obsolete in ANT A3 OD V1)"
@@ -133,13 +145,10 @@ def get_effective_user_session(binding: CredentialBinding | None) -> str:
 
 
 def get_effective_user_id(binding: CredentialBinding | None) -> str:
-    """Extract uppercase client/user ID from `CredentialBinding.public_metadata`."""
+    """Extract client/user ID from `CredentialBinding.public_metadata`."""
     if binding is None:
         return ""
-    uid = str(binding.public_metadata.get("user_id") or "").strip()
-    if not uid:
-        return ""
-    return validate_no_control_chars(uid, field_name="user_id")
+    return _clean_checked_str(binding.public_metadata.get("user_id"), field_name="user_id")
 
 
 def decode_jwt_exp_utc(token: str) -> datetime | None:
@@ -158,12 +167,21 @@ def decode_jwt_exp_utc(token: str) -> datetime | None:
         claims = json.loads(decoded_bytes.decode("utf-8"))
     except Exception:
         return None
-    if not isinstance(claims, Mapping):
+    if not isinstance(claims, Mapping) or "exp" not in claims:
         return None
     exp_val = claims.get("exp")
-    if isinstance(exp_val, int | float) and not isinstance(exp_val, bool) and exp_val > 0:
-        return datetime.fromtimestamp(float(exp_val), tz=UTC)
-    return None
+    if isinstance(exp_val, bool) or not isinstance(exp_val, int | float):
+        return _EPOCH_ZERO_UTC
+    try:
+        exp_f = float(exp_val)
+    except OverflowError:
+        return _EPOCH_ZERO_UTC
+    if not math.isfinite(exp_f) or exp_f <= 0.0 or exp_f > _MAX_VALID_JWT_EXP_SEC:
+        return _EPOCH_ZERO_UTC
+    try:
+        return datetime.fromtimestamp(exp_f, tz=UTC)
+    except (OverflowError, OSError, ValueError):
+        return _EPOCH_ZERO_UTC
 
 
 def next_ist_6am_expiry(issued_at_utc: datetime) -> datetime:
@@ -230,7 +248,7 @@ def build_sso_login_url(
     custom_rest_url: str | None = None,
 ) -> str:
     """Build official Aliceblue SSO redirect URL: `https://ant.aliceblueonline.com/?appcode=<appCode>`."""
-    clean_code = validate_no_control_chars(str(app_code or "").strip(), field_name="app_code")
+    clean_code = _clean_checked_str(app_code, field_name="app_code")
     if not clean_code:
         raise ContractError("[ALICEBLUE] app_code (api_key) is required to build SSO login URL")
     if environment == "paper" and not custom_rest_url:
@@ -245,23 +263,33 @@ def build_sso_login_url(
 
 def extract_sso_callback_params(redirect_url: str) -> tuple[str, str]:
     """Extract `(user_id, auth_code)` from Aliceblue SSO redirect callback URL."""
-    raw = str(redirect_url or "").strip()
+    raw = _clean_checked_str(redirect_url, field_name="redirect_url")
     if not raw:
         raise ContractError("[ALICEBLUE] redirect_url must not be empty")
     parsed = urlparse(raw)
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in {"https", "http"} or not parsed.hostname:
+        raise ContractError(
+            f"[ALICEBLUE] SSO redirect_url must be a valid HTTP(S) URL: {redirect_url!r}"
+        )
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        raise ContractError("[ALICEBLUE] Embedded userinfo is forbidden in SSO redirect_url")
+    if parsed.fragment or "#" in raw:
+        raise ContractError(
+            "[ALICEBLUE] URL fragments are forbidden in SSO redirect_url (RFC 6749 §3.1.2)"
+        )
     params = parse_qs(parsed.query)
     auth_candidates = params.get("authCode") or params.get("authcode") or []
     user_candidates = params.get("userId") or params.get("userid") or params.get("clientId") or []
-    auth_code = str(auth_candidates[0]).strip() if auth_candidates else ""
-    user_id = str(user_candidates[0]).strip() if user_candidates else ""
+    auth_code = (
+        _clean_checked_str(auth_candidates[0], field_name="authCode") if auth_candidates else ""
+    )
+    user_id = _clean_checked_str(user_candidates[0], field_name="userId") if user_candidates else ""
     if not auth_code:
         raise ContractError("[ALICEBLUE] Missing 'authCode' in SSO redirect URL")
     if not user_id:
         raise ContractError("[ALICEBLUE] Missing 'userId' in SSO redirect URL")
-    return (
-        validate_no_control_chars(user_id, field_name="userId"),
-        validate_no_control_chars(auth_code, field_name="authCode"),
-    )
+    return user_id, auth_code
 
 
 def compute_aliceblue_checksum(
@@ -271,9 +299,9 @@ def compute_aliceblue_checksum(
     api_secret: str,
 ) -> str:
     """Compute official session checksum: `SHA-256(userId + authCode + apiSecret)` lowercase hex."""
-    uid = validate_no_control_chars(str(user_id or "").strip(), field_name="userId")
-    acode = validate_no_control_chars(str(auth_code or "").strip(), field_name="authCode")
-    sec = validate_no_control_chars(str(api_secret or "").strip(), field_name="apiSecret")
+    uid = _clean_checked_str(user_id, field_name="userId")
+    acode = _clean_checked_str(auth_code, field_name="authCode")
+    sec = _clean_checked_str(api_secret, field_name="apiSecret")
     if not uid:
         raise ContractError("[ALICEBLUE] userId must not be empty")
     if not acode:
@@ -302,11 +330,13 @@ def build_session_exchange_payload(
 
 def compute_noren_ws_susertoken(user_session: str) -> str:
     """Compute official NorenWS double-SHA256 `susertoken = sha256(sha256(session_id))`."""
-    clean = validate_no_control_chars(str(user_session or "").strip(), field_name="user_session")
+    clean = _clean_checked_str(user_session, field_name="user_session")
     if clean.lower().startswith("bearer "):
         clean = clean[7:].strip()
-    if not clean:
-        raise ContractError("[ALICEBLUE] user_session must not be empty for NorenWS susertoken")
+    if not clean or any(ch.isspace() for ch in clean):
+        raise ContractError(
+            "[ALICEBLUE] user_session must be a non-empty single Bearer token for NorenWS"
+        )
     first_hex = hashlib.sha256(clean.encode("utf-8")).hexdigest()
     return hashlib.sha256(first_hex.encode("utf-8")).hexdigest()
 
@@ -317,7 +347,7 @@ def build_noren_ws_connect_payload(
     user_session: str,
 ) -> dict[str, str]:
     """Construct official `wss://ws1.aliceblueonline.com/NorenWS` `t='c'` connect frame."""
-    cid = validate_no_control_chars(str(client_id or "").strip(), field_name="client_id")
+    cid = _clean_checked_str(client_id, field_name="client_id")
     if not cid:
         raise ContractError("[ALICEBLUE] client_id is required for NorenWS connection")
     api_uid = cid if cid.endswith("_API") else f"{cid}_API"
@@ -336,8 +366,8 @@ def build_order_ws_subscribe_payload(
     user_id: str,
 ) -> dict[str, str]:
     """Construct official `wss://a3.aliceblueonline.com/open-api/order-notify/websocket` frame."""
-    tok = validate_no_control_chars(str(order_token or "").strip(), field_name="orderToken")
-    uid = validate_no_control_chars(str(user_id or "").strip(), field_name="userId")
+    tok = _clean_checked_str(order_token, field_name="orderToken")
+    uid = _clean_checked_str(user_id, field_name="userId")
     if not tok:
         raise ContractError("[ALICEBLUE] orderToken must not be empty")
     if not uid:
@@ -356,9 +386,8 @@ def build_aliceblue_headers(
     extra_headers: Mapping[str, str] | None = None,
 ) -> dict[str, str]:
     """Build official Aliceblue ANT A3 HTTP headers (`Authorization: Bearer <userSession>`)."""
-    clean_ua = validate_no_control_chars(
-        str(user_agent or DEFAULT_USER_AGENT).strip(), field_name="User-Agent"
-    )
+    raw_ua = user_agent or DEFAULT_USER_AGENT
+    clean_ua = _clean_checked_str(raw_ua, field_name="User-Agent")
     headers: dict[str, str] = {
         "Accept": "application/json",
         "Content-Type": "application/json",
@@ -377,8 +406,10 @@ def build_aliceblue_headers(
 
     if extra_headers:
         for k, v in extra_headers.items():
-            clean_k = validate_no_control_chars(str(k).strip(), field_name="header_name")
-            clean_v = validate_no_control_chars(str(v).strip(), field_name=clean_k)
+            clean_k = _clean_checked_str(k, field_name="header_name")
+            if not clean_k:
+                raise ContractError("[ALICEBLUE] header_name must not be empty")
+            clean_v = _clean_checked_str(v, field_name=clean_k)
             headers[clean_k] = clean_v
 
     return headers

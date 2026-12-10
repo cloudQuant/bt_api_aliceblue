@@ -88,8 +88,8 @@ __all__ = [
 
 
 def is_live_aliceblue_host(host: str) -> bool:
-    """Return True if `host` belongs to Aliceblue's live production domain."""
-    norm = str(host or "").strip().lower()
+    """Return True if `host` belongs to Aliceblue's live production domain (FQDN-dot safe)."""
+    norm = str(host or "").strip().lower().rstrip(".")
     if norm in _LIVE_HOSTS:
         return True
     if norm.endswith(".aliceblueonline.com") and "uat" not in norm and "sandbox" not in norm:

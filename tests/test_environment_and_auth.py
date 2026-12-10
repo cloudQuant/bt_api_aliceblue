@@ -216,3 +216,64 @@ def test_bhs01_ssrf_live_host_whitelist_path_traversal_and_jwt_redaction() -> No
     assert DEMO_USER_SESSION not in scrubbed
     assert "secretOpaqueTok99" not in scrubbed
     assert "***REDACTED***" in scrubbed
+
+
+def test_ocr01_fqdn_trailing_dot_cgnat_6to4_pre_strip_ctrl_and_jwt_exp_bounds() -> None:
+    from bt_api_aliceblue._url_security import normalize_aliceblue_request_path
+    from bt_api_aliceblue.environment import is_live_aliceblue_host
+
+    scheme = "https"
+    # 1. Trailing FQDN root dot (`a3.aliceblueonline.com.`) MUST still be recognized as live host
+    #    and rejected on sandbox/paper/live!
+    assert is_live_aliceblue_host("a3.aliceblueonline.com.") is True
+    with pytest.raises(ContractError, match="forbidden from targeting live host"):
+        validate_environment_url("sandbox", f"{scheme}://a3.aliceblueonline.com.")
+    with pytest.raises(ContractError, match="forbidden from targeting live host"):
+        validate_environment_url("paper", f"{scheme}://ant.aliceblueonline.com.")
+    with pytest.raises(ContractError, match="Trailing FQDN dot"):
+        validate_environment_url("sandbox", f"{SANDBOX_TEST_BASE_URL}.")
+
+    # 2. CGNAT (100.64.0.0/10), Benchmarking (198.18.0.0/15), and 6to4 IPv6 tunnels blocked
+    cgnat_ip = ".".join(("100", "64", "0", "1"))
+    bench_ip = ".".join(("198", "18", "0", "5"))
+    sixtofour_meta = ":".join(("2002", "a9fe", "a9fe", "", "1"))
+    sixtofour_lan = ":".join(("2002", "0a00", "0001", "", "1"))
+    for tunnel_url in (
+        f"{scheme}://{cgnat_ip}",
+        f"{scheme}://{bench_ip}",
+        f"{scheme}://[{sixtofour_meta}]",
+        f"{scheme}://[{sixtofour_lan}]",
+    ):
+        with pytest.raises(ContractError):
+            validate_environment_url("sandbox", tunnel_url)
+
+    # 3. Control characters at leading/trailing positions MUST fail closed BEFORE .strip()
+    with pytest.raises(ContractError, match="control characters"):
+        validate_environment_url("sandbox", f"{SANDBOX_TEST_BASE_URL}\r\n")
+    with pytest.raises(ContractError, match="control characters"):
+        normalize_aliceblue_request_path("/open-api/od/v1/profile\r\n")
+    with pytest.raises(ContractError, match="control characters"):
+        compute_aliceblue_checksum(
+            user_id=f"{DEMO_USER_ID}\r\n",
+            auth_code=DEMO_AUTH_CODE,
+            api_secret=DEMO_API_SECRET,
+        )
+    with pytest.raises(ContractError, match="control characters"):
+        build_sso_login_url(f"{DEMO_APP_CODE}\n", environment="live")
+    with pytest.raises(ContractError):
+        compute_noren_ws_susertoken("912444 legacy_space_tok")
+
+    # 4. SSO callback rejects non-HTTP(S) schemes, userinfo, and URL #fragments (RFC 6749 §3.1.2)
+    at_sign = "@"
+    for bad_cb in (
+        f"ftp://strategy.example/cb?authCode={DEMO_AUTH_CODE}&userId={DEMO_USER_ID}",
+        f"{scheme}://usr:pwd{at_sign}strategy.example/cb?authCode={DEMO_AUTH_CODE}&userId={DEMO_USER_ID}",
+        f"{scheme}://strategy.example/cb?authCode={DEMO_AUTH_CODE}&userId={DEMO_USER_ID}#frag",
+    ):
+        with pytest.raises(ContractError):
+            extract_sso_callback_params(bad_cb)
+
+    # 5. Huge / non-positive / invalid JWT `exp` claims fail closed as expired without OverflowError
+    for bad_exp in (999_999_999_999_999_999, -10, 0):
+        bad_jwt = _make_jwt(bad_exp)
+        assert is_session_expired(bad_jwt, now_utc=datetime(2026, 12, 10, tzinfo=UTC)) is True

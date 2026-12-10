@@ -1,17 +1,20 @@
 """Outbound URL/SSRF whitelist and HTTP request-path traversal guards for `bt_api_aliceblue`.
 
-Enforces defensive transport invariants (`BHS-01`):
+Enforces defensive transport invariants (`BHS-01`, `OCR-01`):
 1. `live` environment URLs MUST resolve strictly to official `*.aliceblueonline.com` production
    hosts over `https://` or `wss://` (preventing Bearer RS256 JWT exfiltration to third-party
    hosts via `custom_rest_url` / `custom_ws_url`).
-2. All configured base URLs reject embedded `username:password@` credentials, query strings (`?`),
-   fragments (`#`), control characters, and link-local / cloud-metadata / unspecified / multicast
-   IP literals (including IPv4-mapped IPv6 `::ffff:169.254.169.254`). Private LAN IPs are blocked
-   unless `allow_private_network=True` is explicitly opted in for an isolated UAT harness.
-3. Relative REST request paths reject control characters, protocol-relative prefixes (`//`),
-   backslashes (`\\`), `.` / `..` dot-segment traversal, percent-encoded traversal (`%2e`, `%2f`,
-   `%5c`), and inline query/fragment suffixes (`?`, `#`) so path routing and `RateLimiter` globs
-   can never be bypassed.
+2. Trailing FQDN root dots (e.g. `a3.aliceblueonline.com.`) are normalized before live-host checks
+   and rejected so `sandbox`/`paper` can never bypass live-host isolation via DNS root-dot aliases.
+3. All configured base URLs reject embedded `username:password@` credentials, query strings (`?`),
+   fragments (`#`), control characters (inspected BEFORE `.strip()`), and link-local /
+   cloud-metadata / unspecified / multicast / non-global IP literals (including IPv4-mapped IPv6
+   `::ffff:169.254.169.254`, 6to4 `2002::/16`, Teredo `2001::/32`, and Carrier-Grade NAT
+   `100.64.0.0/10`). Non-global LAN/CGNAT IPs are blocked unless `allow_private_network=True` is
+   explicitly opted in for an isolated sandbox harness.
+4. Relative REST request paths reject control characters (inspected BEFORE `.strip()`),
+   protocol-relative prefixes (`//`), backslashes (`\\`), `.` / `..` dot-segment traversal,
+   percent-encoded traversal (`%2e`, `%2f`, `%5c`), and inline query/fragment suffixes (`?`, `#`).
 """
 
 from __future__ import annotations
@@ -48,6 +51,29 @@ def _check_no_control_chars(value: str, *, field_name: str) -> str:
     return value
 
 
+def _inspect_single_ip(
+    ip_val: ipaddress.IPv4Address | ipaddress.IPv6Address,
+    *,
+    raw_host: str,
+    label: str,
+    allow_loopback: bool,
+    allow_private_network: bool,
+) -> None:
+    if ip_val.is_link_local or ip_val.is_unspecified or ip_val.is_multicast or ip_val.is_reserved:
+        raise ContractError(
+            f"[ALICEBLUE] SSRF guard blocked metadata/link-local/reserved IP in {label}: "
+            f"{raw_host!r}"
+        )
+    if ip_val.is_loopback:
+        if not allow_loopback:
+            raise ContractError(f"[ALICEBLUE] Loopback IP is forbidden for {label}: {raw_host!r}")
+        return
+    if (ip_val.is_private or not ip_val.is_global) and not allow_private_network:
+        raise ContractError(
+            f"[ALICEBLUE] Non-global/private network IP is forbidden for {label}: {raw_host!r}"
+        )
+
+
 def _check_ip_literal_safety(
     host: str,
     *,
@@ -65,26 +91,26 @@ def _check_ip_literal_safety(
     except ValueError:
         return False
 
-    # Unwrap IPv4-mapped IPv6 (e.g. ::ffff:169.254.169.254)
-    effective_ip: ipaddress.IPv4Address | ipaddress.IPv6Address = ip_obj
-    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
-        effective_ip = ip_obj.ipv4_mapped
+    unwrapped: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = []
+    if isinstance(ip_obj, ipaddress.IPv6Address):
+        if ip_obj.ipv4_mapped is not None:
+            unwrapped.append(ip_obj.ipv4_mapped)
+        if ip_obj.sixtofour is not None:
+            unwrapped.append(ip_obj.sixtofour)
+        if ip_obj.teredo is not None:
+            teredo_server, teredo_client = ip_obj.teredo
+            unwrapped.extend((teredo_server, teredo_client))
+    if not unwrapped:
+        unwrapped.append(ip_obj)
 
-    if (
-        effective_ip.is_link_local
-        or effective_ip.is_unspecified
-        or effective_ip.is_multicast
-        or effective_ip.is_reserved
-    ):
-        raise ContractError(
-            f"[ALICEBLUE] SSRF guard blocked metadata/link-local/reserved IP in {label}: {host!r}"
+    for eff_ip in unwrapped:
+        _inspect_single_ip(
+            eff_ip,
+            raw_host=host,
+            label=label,
+            allow_loopback=allow_loopback,
+            allow_private_network=allow_private_network,
         )
-    if effective_ip.is_loopback:
-        if not allow_loopback:
-            raise ContractError(f"[ALICEBLUE] Loopback IP is forbidden for {label}: {host!r}")
-        return True
-    if effective_ip.is_private and not allow_private_network:
-        raise ContractError(f"[ALICEBLUE] Private network IP is forbidden for {label}: {host!r}")
     return True
 
 
@@ -99,14 +125,18 @@ def validate_outbound_base_url(
     allow_private_network: bool = False,
 ) -> str:
     """Validate an outbound REST/WS base URL against environment & SSRF rules."""
-    raw = _check_no_control_chars(str(url or "").strip(), field_name=label)
-    cleaned = raw.rstrip("/")
+    raw_unstripped = _check_no_control_chars(
+        "" if url is None else str(url),
+        field_name=label,
+    )
+    cleaned = raw_unstripped.strip().rstrip("/")
     if not cleaned:
         raise ContractError(f"[ALICEBLUE] {label} must not be empty")
 
     parsed = urlparse(cleaned)
     scheme = (parsed.scheme or "").lower()
-    host = (parsed.hostname or "").lower()
+    raw_host = (parsed.hostname or "").lower()
+    host = raw_host.rstrip(".")
     if scheme not in {"https", "wss", "http", "ws"} or not host:
         raise ContractError(f"[ALICEBLUE] Invalid {label} URL: {url!r}")
 
@@ -123,6 +153,22 @@ def validate_outbound_base_url(
     if parsed.path and any(seg in {".", ".."} for seg in parsed.path.split("/") if seg):
         raise ContractError(f"[ALICEBLUE] Dot-segment traversal is forbidden in {label}: {url!r}")
 
+    is_live = (
+        bool(is_live_host_fn(host))
+        if callable(is_live_host_fn)
+        else (host in OFFICIAL_LIVE_ALICEBLUE_HOSTS)
+    )
+
+    if environment in {"paper", "sandbox"} and is_live:
+        raise ContractError(
+            f"[ALICEBLUE] Environment {environment!r} is forbidden from targeting "
+            f"live host {host!r}"
+        )
+    if raw_host.endswith("."):
+        raise ContractError(
+            f"[ALICEBLUE] Trailing FQDN dot is forbidden in {label} hostname: {raw_host!r}"
+        )
+
     if scheme in {"http", "ws"} and host not in allowed_plain_http_hosts:
         raise ContractError(
             f"[ALICEBLUE] Non-TLS {label} {url!r} is forbidden outside local test hosts"
@@ -135,17 +181,6 @@ def validate_outbound_base_url(
         allow_private_network=(environment == "sandbox" and allow_private_network),
     )
 
-    is_live = (
-        bool(is_live_host_fn(host))
-        if callable(is_live_host_fn)
-        else (host in OFFICIAL_LIVE_ALICEBLUE_HOSTS)
-    )
-
-    if environment in {"paper", "sandbox"} and is_live:
-        raise ContractError(
-            f"[ALICEBLUE] Environment {environment!r} is forbidden from targeting "
-            f"live host {host!r}"
-        )
     if environment == "sandbox" and host in paper_sentinel_hosts:
         raise ContractError(
             "[ALICEBLUE] Aliceblue provides no public retail sandbox host; "
@@ -169,7 +204,11 @@ def validate_outbound_base_url(
 
 def normalize_aliceblue_request_path(raw_path: str) -> str:
     """Validate and canonicalize a relative REST path, blocking traversal and query injection."""
-    text = _check_no_control_chars(str(raw_path or "").strip(), field_name="request_path")
+    raw_unstripped = _check_no_control_chars(
+        "" if raw_path is None else str(raw_path),
+        field_name="request_path",
+    )
+    text = raw_unstripped.strip()
     if not text:
         raise ContractError("[ALICEBLUE] Request path must not be empty")
     if "://" in text or text.startswith("//"):
@@ -191,7 +230,7 @@ def normalize_aliceblue_request_path(raw_path: str) -> str:
         raise ContractError(
             f"[ALICEBLUE] Duplicate slashes are forbidden in request path: {raw_path!r}"
         )
-    decoded = unquote(prefixed)
+    decoded = _check_no_control_chars(unquote(prefixed), field_name="request_path")
     if "\\" in decoded or "?" in decoded or "#" in decoded:
         raise ContractError(
             f"[ALICEBLUE] Encoded query/backslash is forbidden in request path: {raw_path!r}"
