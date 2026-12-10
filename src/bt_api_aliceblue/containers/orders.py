@@ -17,6 +17,8 @@ from bt_api_base._compat import Self
 from bt_api_base.containers.orders.order import OrderData, OrderStatus
 
 from bt_api_aliceblue.containers._helpers import (
+    clean_id_text,
+    clean_token_id,
     decode_aliceblue_json,
     extract_result_rows,
     opt_decimal_float,
@@ -64,7 +66,7 @@ def map_aliceblue_container_order_status(
     *,
     is_place_ack: bool = False,
 ) -> OrderStatus:
-    if raw_status is None or not str(raw_status).strip():
+    if raw_status is None or isinstance(raw_status, bool) or not str(raw_status).strip():
         return OrderStatus.SUBMITTED if is_place_ack else OrderStatus.UNKNOWN
     key = str(raw_status).strip().upper()
     return _ALICEBLUE_CONTAINER_STATUS_MAP.get(key, OrderStatus.UNKNOWN)
@@ -81,9 +83,12 @@ def extract_aliceblue_order_row(
     if target_order_id:
         want = target_order_id.strip()
         for row in rows:
-            oid = str(
-                row.get("brokerOrderId") or row.get("orderNo") or row.get("norenordno") or ""
-            ).strip()
+            oid = (
+                clean_id_text(row.get("brokerOrderId"))
+                or clean_id_text(row.get("orderNo"))
+                or clean_id_text(row.get("norenordno"))
+                or ""
+            )
             if oid == want:
                 return row
         return {}
@@ -121,27 +126,34 @@ class AliceBlueOrderData(OrderData):
             self.has_been_json_encoded = True
 
         row = extract_aliceblue_order_row(self.order_data, target_order_id=self._target_order_id)
-        oid = str(
-            row.get("brokerOrderId") or row.get("orderNo") or row.get("norenordno") or ""
-        ).strip()
+        oid = (
+            clean_id_text(row.get("brokerOrderId"))
+            or clean_id_text(row.get("orderNo"))
+            or clean_id_text(row.get("norenordno"))
+            or ""
+        )
         has_lifecycle_status = row.get("orderStatus") is not None or (
             row.get("status") is not None
+            and not isinstance(row.get("status"), bool)
             and str(row.get("status")).strip().upper() not in {"", "OK", "SUCCESS", "NONE"}
         )
         is_place_ack = bool(oid and not has_lifecycle_status)
 
         exch = str(row.get("exchange") or row.get("exch") or "").strip().upper()
-        inst_id = row.get("instrumentId") or row.get("token")
+        inst_id = clean_token_id(
+            row.get("instrumentId") if row.get("instrumentId") is not None else row.get("token")
+        )
         self.order_exchange_id = exch or None
-        if exch and inst_id not in (None, "", "0", 0):
+        if exch and inst_id is not None:
             self.order_symbol_name = f"{exch}:{inst_id}"
         else:
-            tsym = str(row.get("tradingSymbol") or row.get("tsym") or "").strip()
+            tsym = clean_id_text(row.get("tradingSymbol")) or clean_id_text(row.get("tsym"))
             self.order_symbol_name = f"{exch}:{tsym}" if (exch and tsym) else self.symbol_name
 
         self.order_id = oid or None
-        tag_val = str(row.get("orderTag") or row.get("remarks") or "").strip()
-        self.client_order_id = tag_val if (tag_val and tag_val != "--") else None
+        self.client_order_id = clean_id_text(row.get("orderTag")) or clean_id_text(
+            row.get("remarks")
+        )
 
         side_raw = (
             str(row.get("transactionType") or row.get("transType") or row.get("trantype") or "")

@@ -205,3 +205,104 @@ class TestAliceBlueVenueContractSuite(BaseVenueContractSuite):
         assert mkt_hrs.unified_code == UnifiedErrorCode.MARKET_CLOSED
         assert mkt_hrs.execution_unknown is False
         assert mkt_hrs.is_auth_error is False
+
+    def test_bhs09_containers_thread_safety_bool_token_positive_spec_and_placeholder_safety(
+        self,
+    ) -> None:
+        import concurrent.futures
+
+        from bt_api_aliceblue.containers import clean_token_id
+        from bt_api_aliceblue.instrument_rules import project_aliceblue_instrument_rules
+
+        # 1. clean_token_id rejects bool (`True`/`False`), `0`, negatives, `"--"`, non-integers
+        for bad_tok in (None, True, False, 0, "0", -22, "-22", "--", "", "22.5", "abc"):
+            assert clean_token_id(bad_tok) is None
+        assert clean_token_id(22) == "22"
+        assert clean_token_id("  11536 ") == "11536"
+
+        # 2. `token=True` / `instrumentId=True` NEVER turns into `"NSE:True"` across containers
+        od_bool = AliceBlueOrderData(
+            {"exchange": "NSE", "instrumentId": True, "brokerOrderId": "101"},
+            "NSE:22",
+            "STK",
+            has_been_json_encoded=True,
+        )
+        assert od_bool.get_symbol_name() == "NSE:22"
+        assert od_bool.init_data().order_symbol_name == "NSE:22"
+
+        pos_bool = AliceBluePositionData(
+            {"exchange": "NSE", "instrumentId": True, "netQuantity": "10"},
+            "NSE:14366",
+            "STK",
+            has_been_json_encoded=True,
+        )
+        assert pos_bool.init_data().position_symbol_name == "NSE:14366"
+
+        trd_bool = AliceBlueTradeData(
+            {"exchange": "NSE", "instrumentId": True, "exchangeTradeId": True},
+            "NSE:14366",
+            "STK",
+            has_been_json_encoded=True,
+        )
+        trd_bool.init_data()
+        assert trd_bool.trade_symbol_name == "NSE:14366"
+        assert trd_bool.trade_id is None
+
+        ob_bool = AliceBlueOrderBookData(
+            {"e": "NSE", "tk": True, "bp1": "100.0", "bq1": "5"},
+            "NSE:22",
+            "STK",
+            has_been_json_encoded=True,
+        )
+        assert ob_bool.init_data().order_book_symbol_name == "NSE:22"
+
+        # 3. Negative/zero tick_size & lot_size fall back to safe positive defaults; bool -> ""
+        sym_bad = AliceBlueSymbolData(
+            {"exch": "NSE", "token": "22", "tick_size": "-0.05", "lot_size": "-10"},
+            has_been_json_encoded=True,
+        ).init_data()
+        assert sym_bad.price_unit == 0.05
+        assert sym_bad.qty_unit == 1.0
+        assert sym_bad.min_qty == 1.0
+
+        sym_bool_tok = AliceBlueSymbolData(
+            {"exch": "NSE", "token": True, "tick_size": "0.05", "lot_size": "1"},
+            has_been_json_encoded=True,
+        ).init_data()
+        assert sym_bool_tok.symbol_name == ""
+
+        # Overflow expiry digit string in Contract Master degrades safely to None
+        projected = project_aliceblue_instrument_rules(
+            [{"exch": "NFO", "token": "54957", "expiry": "999999999999999999999"}]
+        )
+        assert len(projected) == 1
+        assert projected[0].instrument_id.expiry is None
+
+        # 4. Ticker extract_decimals_inr handles `"--"`, `bool`, and negatives without throwing
+        tk_dash = AliceBlueTickerData(
+            {"e": "NSE", "tk": True, "ltp": "--", "bp1": True, "sp1": "-10", "o": "1350.05"},
+            "NSE:22",
+            "STK",
+            has_been_json_encoded=True,
+        )
+        decs = tk_dash.extract_decimals_inr()
+        assert tk_dash.get_ticker_symbol_name() == "NSE:22"
+        assert decs["last_price"] is None
+        assert decs["bid_price"] is None
+        assert decs["ask_price"] is None
+        assert str(decs["open"]) == "1350.05"
+
+        # 5. Concurrent multi-threaded first-read on uninitialized & frozen containers is race-free
+        limits = load_golden("limits.json")
+        ohlc = load_golden("multi_ohlc.json")
+        acct = AliceBlueAccountData(limits, "INR", "STK", has_been_json_encoded=True)
+        ticker = AliceBlueTickerData(ohlc, "NSE:22", "STK", has_been_json_encoded=True)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+            acct_vals = list(pool.map(lambda _: acct.get_available_margin(), range(24)))
+            tk_vals = list(pool.map(lambda _: ticker.get_last_price(), range(24)))
+        assert all(v == 245000.5 for v in acct_vals)
+        assert all(v == 1350.9 for v in tk_vals)
+        acct.freeze()
+        ticker.freeze()
+        assert acct.get_available_margin() == 245000.5
+        assert ticker.extract_decimals_inr()["last_price"] is not None

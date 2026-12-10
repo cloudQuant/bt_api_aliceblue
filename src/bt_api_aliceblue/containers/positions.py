@@ -11,6 +11,8 @@ from bt_api_base._compat import Self
 from bt_api_base.containers.positions.position import PositionData
 
 from bt_api_aliceblue.containers._helpers import (
+    clean_id_text,
+    clean_token_id,
     decode_aliceblue_json,
     extract_result_rows,
     opt_decimal_float,
@@ -57,19 +59,19 @@ class AliceBluePositionData(PositionData):
             self.has_been_json_encoded = True
 
         row = extract_aliceblue_position_row(self.position_data)
-        self.account_id = str(row.get("clientId") or "").strip() or None
+        self.account_id = clean_id_text(row.get("clientId"))
 
         # Case 1: DEMAT Holding (`GET /open-api/od/v1/holdings/CNC` or `/MTF`)
         if "isin" in row or "dpQuantity" in row or "nseInstrumentId" in row:
-            nse_id = row.get("nseInstrumentId")
-            bse_id = row.get("bseInstrumentId")
-            if nse_id not in (None, "", 0, "0"):
+            nse_id = clean_token_id(row.get("nseInstrumentId"))
+            bse_id = clean_token_id(row.get("bseInstrumentId"))
+            if nse_id is not None:
                 self.position_symbol_name = f"NSE:{nse_id}"
-            elif bse_id not in (None, "", 0, "0"):
+            elif bse_id is not None:
                 self.position_symbol_name = f"BSE:{bse_id}"
             else:
-                self.position_symbol_name = str(
-                    row.get("formattedInstrumentName") or self.symbol_name
+                self.position_symbol_name = (
+                    clean_id_text(row.get("formattedInstrumentName")) or self.symbol_name
                 )
 
             total_qty = to_decimal(row.get("totalQuantity"), "0")
@@ -92,17 +94,15 @@ class AliceBluePositionData(PositionData):
             if avg_px > Decimal("0") and ltp_px > Decimal("0") and eff_qty > Decimal("0"):
                 self.position_unrealized_pnl = float((ltp_px - avg_px) * eff_qty)
             self.margin_type = str(row.get("product") or "DELIVERY").strip().upper()
-            self.position_id = str(row.get("isin") or self.position_symbol_name)
+            self.position_id = clean_id_text(row.get("isin")) or self.position_symbol_name
             self.has_been_init_data = True
             return self
 
         # Case 2: Open Position (`GET /open-api/od/v1/positions`)
         exch = str(row.get("exchange") or "").strip().upper()
-        inst_id = row.get("instrumentId")
+        inst_id = clean_token_id(row.get("instrumentId"))
         self.position_symbol_name = (
-            f"{exch}:{inst_id}"
-            if (exch and inst_id not in (None, "", 0, "0"))
-            else self.symbol_name
+            f"{exch}:{inst_id}" if (exch and inst_id is not None) else self.symbol_name
         )
         self.margin_type = str(row.get("product") or "").strip().upper() or None
 

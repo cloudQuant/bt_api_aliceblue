@@ -8,11 +8,13 @@ from collections.abc import Mapping
 from decimal import Decimal
 from typing import Any
 
-from bt_api_base.contracts.errors import MalformedPayloadError
+from bt_api_base.contracts.errors import ContractError, MalformedPayloadError
 
 from bt_api_aliceblue.normalization import parse_aliceblue_timestamp_utc, to_decimal
 
 __all__ = [
+    "clean_id_text",
+    "clean_token_id",
     "decode_aliceblue_json",
     "extract_limits_metrics",
     "extract_result_rows",
@@ -20,6 +22,32 @@ __all__ = [
     "parse_epoch_seconds",
     "snapshot_payload",
 ]
+
+
+def clean_token_id(raw: Any) -> str | None:
+    """Return canonical positive integer token text, rejecting bool, 0, negatives, and '--'."""
+    if raw is None or isinstance(raw, bool):
+        return None
+    text = str(raw).strip()
+    if not text or text == "--":
+        return None
+    try:
+        dec = to_decimal(text, default=None)
+    except ContractError:
+        return None
+    if dec <= Decimal("0") or dec != dec.to_integral_value():
+        return None
+    return str(int(dec))
+
+
+def clean_id_text(raw: Any) -> str | None:
+    """Return trimmed non-empty identifier string, rejecting `None`, `bool`, and `'--'`."""
+    if raw is None or isinstance(raw, bool):
+        return None
+    text = str(raw).strip()
+    if not text or text == "--":
+        return None
+    return text
 
 
 def snapshot_payload(value: Any) -> Any:
@@ -51,12 +79,12 @@ def decode_aliceblue_json(raw: Any, *, container_name: str) -> Any:
 
 def extract_result_rows(raw: Any) -> list[Mapping[str, Any]]:
     """Extract row dicts from Aliceblue `{"result": [...]}` or `{"data": [...]}` envelopes."""
-    if isinstance(raw, list):
+    if isinstance(raw, list | tuple):
         return [r for r in raw if isinstance(r, Mapping)]
     if isinstance(raw, Mapping):
         for key in ("result", "data"):
             inner = raw.get(key)
-            if isinstance(inner, list):
+            if isinstance(inner, list | tuple):
                 return [r for r in inner if isinstance(r, Mapping)]
             if isinstance(inner, Mapping):
                 return [inner]
@@ -71,7 +99,10 @@ def opt_decimal_float(raw: Any) -> float | None:
     text = str(raw).strip().replace(",", "")
     if not text or text == "--":
         return None
-    dec = to_decimal(text, default=None)
+    try:
+        dec = to_decimal(text, default=None)
+    except ContractError:
+        return None
     val = float(dec)
     return val if math.isfinite(val) else None
 
@@ -87,23 +118,10 @@ def parse_epoch_seconds(raw_ts: Any) -> float | None:
 
 
 def extract_limits_metrics(raw: Any) -> dict[str, Decimal]:
-    """Extract canonical INR margin/balance figures from `GET /open-api/od/v1/limits`.
-
-    Grounded in official Funds (`https://v2api.aliceblueonline.com/Funds/`) fields:
-    - `tradingLimit`: Maximum limit available for trading
-    - `openingCashLimit`: Cash available at start of trading day
-    - `intradayPayin`: Intraday funds added/settled
-    - `collateralMargin`: Pledged securities margin
-    - `creditForSell`: Proceeds receivable from securities sold
-    - `adhocMargin`: Broker manual adhoc margin
-    - `utilizedMargin`: Total margin used for open positions and orders
-    - `blockedForPayout`: Funds blocked for withdrawal
-    - `utilizedSpanMargin`, `utilizedExposureMargin`: Derivative SPAN + Exposure breakdown
-    """
+    """Extract canonical INR margin/balance figures from `GET /open-api/od/v1/limits`."""
     rows = extract_result_rows(raw)
     row: Mapping[str, Any] = rows[0] if rows else (raw if isinstance(raw, Mapping) else {})
 
-    # Pre-normalized dict fallback
     if "available_margin" in row or ("cash" in row and "tradingLimit" not in row):
         avail = to_decimal(row.get("available_margin", row.get("cash", "0")), "0")
         used = to_decimal(row.get("used_margin", "0"), "0")

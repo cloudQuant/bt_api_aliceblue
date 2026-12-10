@@ -16,7 +16,11 @@ from typing import Any
 from bt_api_base._compat import Self
 from bt_api_base.containers.orderbooks.orderbook import OrderBookData
 
-from bt_api_aliceblue.containers._helpers import decode_aliceblue_json, snapshot_payload
+from bt_api_aliceblue.containers._helpers import (
+    clean_token_id,
+    decode_aliceblue_json,
+    snapshot_payload,
+)
 from bt_api_aliceblue.normalization import to_decimal
 
 __all__ = [
@@ -120,9 +124,10 @@ class AliceBlueOrderBookData(OrderBookData):
 
         frame = self.order_book_data if isinstance(self.order_book_data, Mapping) else {}
         exch = str(frame.get("e") or frame.get("exchange") or "").strip().upper()
-        tok = frame.get("tk") or frame.get("token")
-        tok_valid = not isinstance(tok, bool) and tok not in (None, "", 0, "0", "--")
-        self.order_book_symbol_name = f"{exch}:{tok}" if (exch and tok_valid) else self.symbol_name
+        tok = clean_token_id(frame.get("tk") if frame.get("tk") is not None else frame.get("token"))
+        self.order_book_symbol_name = (
+            f"{exch}:{tok}" if (exch and tok is not None) else self.symbol_name
+        )
 
         bids, asks = parse_noren_depth_levels(frame)
         self.bid_price_list = [float(px) for px, _qty, _cnt in bids]

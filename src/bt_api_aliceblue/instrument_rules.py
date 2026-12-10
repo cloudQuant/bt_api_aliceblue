@@ -79,10 +79,10 @@ def _get_ci(row: Mapping[str, Any], *keys: str) -> Any:
 
 
 def _format_expiry(raw_expiry: Any) -> str | None:
-    if raw_expiry is None:
+    if raw_expiry is None or isinstance(raw_expiry, bool):
         return None
     text = str(raw_expiry).strip()
-    if not text or text in {"0", "None", "null"}:
+    if not text or text in {"0", "None", "null", "--"}:
         return None
     if text.isdigit():
         ts = int(text)
@@ -90,7 +90,12 @@ def _format_expiry(raw_expiry: Any) -> str | None:
             return None
         if ts > 10_000_000_000:
             ts //= 1000
-        return datetime.fromtimestamp(ts, tz=UTC).strftime("%Y-%m-%d")
+        if ts > 32_503_680_000:
+            return None
+        try:
+            return datetime.fromtimestamp(ts, tz=UTC).strftime("%Y-%m-%d")
+        except (OverflowError, OSError, ValueError):
+            return None
     return text
 
 

@@ -9,6 +9,8 @@ from typing import Any
 from bt_api_base.containers.symbols.symbol import SymbolData
 
 from bt_api_aliceblue.containers._helpers import (
+    clean_id_text,
+    clean_token_id,
     decode_aliceblue_json,
     extract_result_rows,
     opt_decimal_float,
@@ -60,18 +62,17 @@ class AliceBlueSymbolData(SymbolData):
         rows = extract_result_rows(self.symbol_data)
         row: Mapping[str, Any] = rows[0] if rows else {}
         exch = str(_get_ci(row, "exch", "exchange") or "").strip().upper()
-        tok = _get_ci(row, "token", "instrumentId", "instrument_id")
+        tok = clean_token_id(_get_ci(row, "token", "instrumentId", "instrument_id"))
         self.symbol_name = f"{exch}:{tok}" if (exch and tok is not None) else ""
-        self.base_asset = (
-            str(
-                _get_ci(row, "symbol", "trading_symbol", "tradingsymbol", "tradingSymbol") or ""
-            ).strip()
-            or None
+        self.base_asset = clean_id_text(
+            _get_ci(row, "symbol", "trading_symbol", "tradingsymbol", "tradingSymbol")
         )
         self.quote_asset = "INR"
         self.fee_currency = "INR"
-        self.price_unit = opt_decimal_float(_get_ci(row, "tick_size", "ticksize")) or 0.05
-        lot = opt_decimal_float(_get_ci(row, "lot_size", "lotsize", "board_lot_quantity")) or 1.0
+        raw_tick = opt_decimal_float(_get_ci(row, "tick_size", "ticksize"))
+        self.price_unit = raw_tick if (raw_tick is not None and raw_tick > 0.0) else 0.05
+        raw_lot = opt_decimal_float(_get_ci(row, "lot_size", "lotsize", "board_lot_quantity"))
+        lot = raw_lot if (raw_lot is not None and raw_lot > 0.0) else 1.0
         self.qty_unit = lot
         self.min_qty = lot
         self.max_qty = 50000000.0

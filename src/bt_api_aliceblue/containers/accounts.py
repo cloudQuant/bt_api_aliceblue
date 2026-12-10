@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Mapping
+from decimal import Decimal
 from typing import Any
 
 from bt_api_base._compat import Self
@@ -11,6 +12,7 @@ from bt_api_base.containers.accounts.account import AccountData
 from bt_api_base.containers.balances.balance import BalanceData
 
 from bt_api_aliceblue.containers._helpers import (
+    clean_id_text,
     decode_aliceblue_json,
     extract_limits_metrics,
     snapshot_payload,
@@ -55,16 +57,18 @@ class AliceBlueBalanceData(BalanceData):
 
         metrics = extract_limits_metrics(self.balance_data)
         raw = self.balance_data if isinstance(self.balance_data, Mapping) else {}
-        self.account_id = self._explicit_account_id or str(
-            raw.get("account_id") or raw.get("clientId") or raw.get("userId") or ""
+        self.account_id = (
+            clean_id_text(self._explicit_account_id)
+            or clean_id_text(raw.get("account_id"))
+            or clean_id_text(raw.get("clientId"))
+            or clean_id_text(raw.get("userId"))
+            or ""
         )
         self.account_type = str(raw.get("currency") or self.symbol_name or "INR")
         self.margin = float(metrics["total_margin"])
         self.available_margin = float(metrics["available_margin"])
         self.used_margin = float(metrics["used_margin"])
         self.unrealized_profit = float(metrics["unrealized_pnl"])
-        from decimal import Decimal
-
         self.max_withdraw_amount = float(
             max(
                 metrics["opening_cash"] - metrics["used_margin"] - metrics["blocked_for_payout"],
@@ -122,8 +126,12 @@ class AliceBlueAccountData(AccountData):
 
         metrics = extract_limits_metrics(self.account_data)
         raw = self.account_data if isinstance(self.account_data, Mapping) else {}
-        self.account_id = self._explicit_account_id or str(
-            raw.get("account_id") or raw.get("clientId") or raw.get("userId") or ""
+        self.account_id = (
+            clean_id_text(self._explicit_account_id)
+            or clean_id_text(raw.get("account_id"))
+            or clean_id_text(raw.get("clientId"))
+            or clean_id_text(raw.get("userId"))
+            or ""
         )
         self.account_type = str(raw.get("currency") or self.symbol_name or "INR")
         self.total_margin = float(metrics["total_margin"])
@@ -152,8 +160,7 @@ class AliceBlueAccountData(AccountData):
         return self
 
     def get_all_data(self) -> dict[str, Any]:
-        if not self.has_been_init_data:
-            self.init_data()
+        self._ensure_init()
         return dict(self.all_data or {})
 
     def get_exchange_name(self) -> str:
@@ -172,48 +179,41 @@ class AliceBlueAccountData(AccountData):
         return float(self.local_update_time or 0.0)
 
     def get_account_id(self) -> str | None:
-        if not self.has_been_init_data:
-            self.init_data()
+        self._ensure_init()
         return self.account_id
 
     def get_account_type(self) -> str | None:
-        if not self.has_been_init_data:
-            self.init_data()
+        self._ensure_init()
         return self.account_type
 
     def get_margin(self) -> float | None:
-        if not self.has_been_init_data:
-            self.init_data()
+        self._ensure_init()
         return self.total_margin
 
     def get_total_margin(self) -> float | None:
         return self.get_margin()
 
     def get_used_margin(self) -> float | None:
-        if not self.has_been_init_data:
-            self.init_data()
+        self._ensure_init()
         return self.total_used_margin
 
     def get_total_used_margin(self) -> float | None:
         return self.get_used_margin()
 
     def get_available_margin(self) -> float | None:
-        if not self.has_been_init_data:
-            self.init_data()
+        self._ensure_init()
         return self.total_available_margin
 
     def get_total_available_margin(self) -> float | None:
         return self.get_available_margin()
 
     def get_unrealized_profit(self) -> float | None:
-        if not self.has_been_init_data:
-            self.init_data()
+        self._ensure_init()
         return self.total_unrealized_profit
 
     def get_total_unrealized_profit(self) -> float | None:
         return self.get_unrealized_profit()
 
     def get_total_wallet_balance(self) -> float | None:
-        if not self.has_been_init_data:
-            self.init_data()
+        self._ensure_init()
         return self.total_wallet_balance

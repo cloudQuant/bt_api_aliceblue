@@ -9,6 +9,8 @@ from typing import Any
 from bt_api_base.containers.trades.trade import TradeData
 
 from bt_api_aliceblue.containers._helpers import (
+    clean_id_text,
+    clean_token_id,
     decode_aliceblue_json,
     extract_result_rows,
     opt_decimal_float,
@@ -33,7 +35,7 @@ def extract_aliceblue_trade_row(
     if target_trade_id:
         want = target_trade_id.strip()
         for row in rows:
-            if str(row.get("exchangeTradeId") or "").strip() == want:
+            if (clean_id_text(row.get("exchangeTradeId")) or "") == want:
                 return row
         return {}
     return rows[0]
@@ -74,15 +76,15 @@ class AliceBlueTradeData(TradeData):
 
         row = extract_aliceblue_trade_row(self.trade_data, target_trade_id=self._target_trade_id)
         exch = str(row.get("exchange") or "").strip().upper()
-        inst_id = row.get("instrumentId")
+        inst_id = clean_token_id(row.get("instrumentId"))
         self.trade_symbol_name = (
             f"{exch}:{inst_id}"
-            if (exch and inst_id not in (None, "", 0, "0"))
-            else str(row.get("tradingSymbol") or self.symbol_name or "")
+            if (exch and inst_id is not None)
+            else (clean_id_text(row.get("tradingSymbol")) or self.symbol_name or "")
         )
-        self.trade_id = str(row.get("exchangeTradeId") or "").strip() or None
-        self.order_id = (
-            str(row.get("brokerOrderId") or row.get("exchangeOrderId") or "").strip() or None
+        self.trade_id = clean_id_text(row.get("exchangeTradeId"))
+        self.order_id = clean_id_text(row.get("brokerOrderId")) or clean_id_text(
+            row.get("exchangeOrderId")
         )
         side_raw = str(row.get("transactionType") or "").strip().upper()
         self.trade_side = (

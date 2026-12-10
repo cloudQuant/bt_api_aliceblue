@@ -10,8 +10,10 @@ from typing import Any
 
 from bt_api_base._compat import Self
 from bt_api_base.containers.tickers.ticker import TickerData
+from bt_api_base.contracts.errors import ContractError
 
 from bt_api_aliceblue.containers._helpers import (
+    clean_token_id,
     decode_aliceblue_json,
     extract_result_rows,
     opt_decimal_float,
@@ -35,9 +37,10 @@ def extract_aliceblue_ticker_row(
     if not rows:
         return {}
     if target_token:
-        want = target_token.strip()
+        want = clean_token_id(target_token) or target_token.strip()
         for row in rows:
-            if str(row.get("tk") or row.get("token") or "").strip() == want:
+            tok_raw = row.get("tk") if row.get("tk") is not None else row.get("token")
+            if clean_token_id(tok_raw) == want:
                 return row
     return rows[0]
 
@@ -89,8 +92,8 @@ class AliceBlueTickerData(TickerData):
 
         row = extract_aliceblue_ticker_row(self.ticker_data, target_token=self._target_token)
         exch = str(row.get("e") or row.get("exchange") or "").strip().upper()
-        tok = row.get("tk") or row.get("token")
-        if exch and tok not in (None, "", 0, "0"):
+        tok = clean_token_id(row.get("tk") if row.get("tk") is not None else row.get("token"))
+        if exch and tok is not None:
             self.ticker_symbol_name = f"{exch}:{tok}"
         else:
             self.ticker_symbol_name = self.symbol_name
@@ -143,8 +146,7 @@ class AliceBlueTickerData(TickerData):
         return self
 
     def get_all_data(self) -> dict[str, Any]:
-        if not self.has_been_init_data:
-            self.init_data()
+        self._ensure_init()
         return dict(self.all_data or {})
 
     def get_exchange_name(self) -> str:
@@ -157,79 +159,72 @@ class AliceBlueTickerData(TickerData):
         return str(self.symbol_name)
 
     def get_ticker_symbol_name(self) -> str | None:
-        if not self.has_been_init_data:
-            self.init_data()
+        self._ensure_init()
         return self.ticker_symbol_name
 
     def get_asset_type(self) -> str:
         return str(self.asset_type)
 
     def get_server_time(self) -> float | None:
-        if not self.has_been_init_data:
-            self.init_data()
+        self._ensure_init()
         return self.server_time
 
     def get_bid_price(self) -> float | None:
-        if not self.has_been_init_data:
-            self.init_data()
+        self._ensure_init()
         return self.bid_price
 
     def get_ask_price(self) -> float | None:
-        if not self.has_been_init_data:
-            self.init_data()
+        self._ensure_init()
         return self.ask_price
 
     def get_bid_volume(self) -> float | None:
-        if not self.has_been_init_data:
-            self.init_data()
+        self._ensure_init()
         return self.bid_volume
 
     def get_ask_volume(self) -> float | None:
-        if not self.has_been_init_data:
-            self.init_data()
+        self._ensure_init()
         return self.ask_volume
 
     def get_last_price(self) -> float | None:
-        if not self.has_been_init_data:
-            self.init_data()
+        self._ensure_init()
         return self.last_price
 
     def get_last_volume(self) -> float | None:
-        if not self.has_been_init_data:
-            self.init_data()
+        self._ensure_init()
         return self.last_volume
 
     def get_open_24h(self) -> float | None:
-        if not self.has_been_init_data:
-            self.init_data()
+        self._ensure_init()
         return self.open_24h
 
     def get_high_24h(self) -> float | None:
-        if not self.has_been_init_data:
-            self.init_data()
+        self._ensure_init()
         return self.high_24h
 
     def get_low_24h(self) -> float | None:
-        if not self.has_been_init_data:
-            self.init_data()
+        self._ensure_init()
         return self.low_24h
 
     def get_vol_24h(self) -> float | None:
-        if not self.has_been_init_data:
-            self.init_data()
+        self._ensure_init()
         return self.vol_24h
 
     def extract_decimals_inr(self) -> dict[str, Decimal | None]:
         """Extract exact `Decimal` INR prices/sizes from raw payload without float drift."""
-        if not self.has_been_init_data:
-            self.init_data()
+        self._ensure_init()
         row = extract_aliceblue_ticker_row(self.ticker_data, target_token=self._target_token)
 
         def _conv(raw_val: Any) -> Decimal | None:
-            if raw_val is None or str(raw_val).strip() == "":
+            if raw_val is None or isinstance(raw_val, bool):
                 return None
-            dec = to_decimal(raw_val, default=None)
-            return dec if (dec is not None and dec > Decimal("0")) else None
+            text = str(raw_val).strip()
+            if not text or text == "--":
+                return None
+            try:
+                dec = to_decimal(raw_val, default=None)
+            except ContractError:
+                return None
+            return dec if dec > Decimal("0") else None
 
         return {
             "last_price": _conv(row.get("ltp") if row.get("ltp") is not None else row.get("lp")),
