@@ -782,3 +782,21 @@ class TestAliceBlueVenueContractSuite(BaseVenueContractSuite):
         assert pos_miss.position_symbol_name == "NSE:99999"
         assert pos_miss.position_volume == 0.0
         assert extract_aliceblue_position_row(multi_pos, target_symbol="NSE:99999") == {}
+
+    def test_ocr03_07_ci_py313_matrix_release_single_build_artifact_and_gitignore_golden_guard(
+        self,
+    ) -> None:
+        ci_text = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        assert '"3.11"' in ci_text
+        assert '"3.12"' in ci_text
+        assert '"3.13"' in ci_text
+
+        rel_text = (REPO_ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+        assert rel_text.count("persist-credentials: false") >= 4
+        assert rel_text.count("python -m build") == 1
+        assert "actions/upload-artifact@v4" in rel_text
+        assert rel_text.count("actions/download-artifact@v4") == 3
+
+        gitignore_text = (REPO_ROOT / ".gitignore").read_text(encoding="utf-8")
+        assert "!tests/golden/" in gitignore_text
+        assert "!tests/golden/*.json" in gitignore_text
