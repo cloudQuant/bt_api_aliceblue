@@ -19,6 +19,7 @@ Enforces official Aliceblue ANT A3 Open API V2 & SEBI rules:
 from __future__ import annotations
 
 import hashlib
+import math
 import re
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
@@ -40,6 +41,7 @@ ALICEBLUE_MAX_ALGO_ID_LEN = 12
 ALICEBLUE_MAX_DEVICE_ID_LEN = 98
 ALICEBLUE_MAX_ORDER_QUANTITY = Decimal("50000000")
 ALLOWED_ALICEBLUE_QUANTITY_UNITS: frozenset[str] = frozenset({"shares", "lots", "base"})
+_MAX_VALID_EPOCH_SEC = 32_503_680_000.0  # 3000-01-01T00:00:00Z upper sanity ceiling
 
 _IST_DATETIME_FORMATS: tuple[str, ...] = (
     "%Y-%m-%d %H:%M:%S",
@@ -121,32 +123,42 @@ def to_decimal(raw: Any, default: str | None = "0") -> Decimal:
     return dec
 
 
+def _epoch_to_utc_safe(raw_epoch: float) -> datetime:
+    if not math.isfinite(raw_epoch) or raw_epoch <= 0.0:
+        return datetime.now(UTC)
+    val = raw_epoch / 1000.0 if raw_epoch > 10_000_000_000.0 else raw_epoch
+    if val <= 0.0 or val > _MAX_VALID_EPOCH_SEC:
+        return datetime.now(UTC)
+    try:
+        return datetime.fromtimestamp(val, tz=UTC)
+    except (OverflowError, OSError, ValueError):
+        return datetime.now(UTC)
+
+
 def parse_aliceblue_timestamp_utc(raw_ts: Any) -> datetime:
     """Parse Aliceblue IST timestamps or Unix epochs into timezone-aware UTC `datetime`."""
+    if isinstance(raw_ts, bool):
+        return datetime.now(UTC)
     if isinstance(raw_ts, datetime):
         if raw_ts.tzinfo is None:
             return raw_ts.replace(tzinfo=_IST).astimezone(UTC)
         return raw_ts.astimezone(UTC)
 
-    if isinstance(raw_ts, int | float) and not isinstance(raw_ts, bool):
-        val = float(raw_ts)
-        if val <= 0:
+    if isinstance(raw_ts, int | float):
+        try:
+            return _epoch_to_utc_safe(float(raw_ts))
+        except OverflowError:
             return datetime.now(UTC)
-        if val > 10_000_000_000:
-            val /= 1000.0
-        return datetime.fromtimestamp(val, tz=UTC)
 
     text = str(raw_ts or "").strip()
     if not text or text in {"0", "--"}:
         return datetime.now(UTC)
 
     if text.isdigit():
-        val = float(text)
-        if val <= 0:
+        try:
+            return _epoch_to_utc_safe(float(text))
+        except OverflowError:
             return datetime.now(UTC)
-        if val > 10_000_000_000:
-            val /= 1000.0
-        return datetime.fromtimestamp(val, tz=UTC)
 
     # Intraday feed time `"HH:MM"` or `"HH:MM:SS"` on current IST date
     if re.match(r"^\d{2}:\d{2}(:\d{2})?$", text):

@@ -393,3 +393,65 @@ def test_bhs04_transport_lifecycle_csv_cap_nonblocking_queue_and_rate_buckets() 
     status = limiter.get_status()
     assert status["aliceblue_order_300_rpm"]["limit"] == 300
     assert status["aliceblue_data_300_rpm"]["limit"] == 300
+
+
+def test_bhs08_strict_make_order_bool_guards_ec089_and_timestamp_overflow() -> None:
+    from bt_api_aliceblue.normalization import parse_aliceblue_timestamp_utc
+
+    recorded: list[httpx.Request] = []
+    feed = _make_sandbox_feed(recorded=recorded)
+    try:
+        # 1. Typos in make_order MUST raise ContractError instead of silently placing BUY LIMIT!
+        for bad_ot in ("", "buylimit", "long-limit", "buy-foo", "short-market"):
+            with pytest.raises(ContractError):
+                feed.make_order("NSE:22", 10, 1350.0, bad_ot)
+
+        # Explicit side="sell" with unprefixed "stop-limit" MUST place SELL SL (never BUY LIMIT!)
+        feed.make_order("NSE:22", 10, 1340.0, "stop-limit", side="sell", trigger_price=1345.0)
+        sent = json.loads(recorded[-1].content.decode())[0]
+        assert sent["transactionType"] == "SELL"
+        assert sent["orderType"] == "SL"
+        assert sent["slTriggerPrice"] == 1345
+
+        # Conflicting side="SELL" + order_type="buy-limit" rejected
+        with pytest.raises(ContractError, match="Conflicting"):
+            feed.make_order("NSE:22", 10, 1350.0, "buy-limit", side="SELL")
+
+        # 2. disclosedQuantity negative (EC981), equal to total (EC089), or exceeding total (EC975)
+        with pytest.raises(ContractError, match="EC981"):
+            feed.place_order(
+                symbol="NSE:22", side="BUY", quantity=10, price="1350", disclosed_quantity=-1
+            )
+        with pytest.raises(ContractError, match="EC089"):
+            feed.place_order(
+                symbol="NSE:22", side="BUY", quantity=10, price="1350", disclosed_quantity=10
+            )
+        with pytest.raises(ContractError, match="EC975"):
+            feed.place_order(
+                symbol="NSE:22", side="BUY", quantity=10, price="1350", disclosed_quantity=11
+            )
+
+        # 3. Boolean values rejected across quantity / count / interval / brokerOrderId
+        with pytest.raises(ContractError):
+            feed.place_order(symbol="NSE:22", side="BUY", quantity=True, price="1350")
+        with pytest.raises(ContractError):
+            feed.get_historical_chart("NSE:22", "1m", count=True)
+        with pytest.raises(ContractError):
+            feed.get_option_chain("NIFTY", "25AUG26", interval=True)
+        with pytest.raises(ContractError):
+            feed.cancel_order("NSE:22", True)
+
+        # 4. NaN / Inf / bool / Year-999999 overflow timestamps degrade safely without crashing
+        for bad_ts in (
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+            True,
+            -999,
+            1e30,
+            "999999999999999999999999",
+        ):
+            parsed = parse_aliceblue_timestamp_utc(bad_ts)
+            assert parsed.tzinfo is not None
+    finally:
+        feed.disconnect()
