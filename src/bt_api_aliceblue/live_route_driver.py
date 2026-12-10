@@ -24,7 +24,7 @@ import threading
 import time
 from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any, Self, TypeVar
 from urllib.parse import urlparse
@@ -72,6 +72,7 @@ from bt_api_aliceblue.containers import (
 )
 from bt_api_aliceblue.direct_write_provider import (
     AliceBlueDirectWriteProvider,
+    map_aliceblue_lifecycle_status,
     project_aliceblue_order_snapshot,
 )
 from bt_api_aliceblue.environment import (
@@ -88,6 +89,7 @@ from bt_api_aliceblue.errors import (
 from bt_api_aliceblue.feeds.stock import AliceBlueRequestDataStock
 from bt_api_aliceblue.instrument_rules import project_aliceblue_instrument_rules
 from bt_api_aliceblue.normalization import (
+    derive_aliceblue_order_tag,
     is_fill_after_cursor,
     parse_aliceblue_fills_cursor,
     parse_aliceblue_timestamp_utc,
@@ -104,8 +106,59 @@ __all__ = [
     "create_aliceblue_live_route_driver",
 ]
 
+_K = TypeVar("_K")
 _T = TypeVar("_T")
 _MAX_SNAPSHOT_CACHE = 512
+_HISTORY_LIFECYCLE_RANK: dict[OrderLifecycleStatus, int] = {
+    OrderLifecycleStatus.EXECUTION_UNKNOWN: 0,
+    OrderLifecycleStatus.SUBMITTED: 1,
+    OrderLifecycleStatus.OPEN: 2,
+    OrderLifecycleStatus.PARTIALLY_FILLED: 3,
+    OrderLifecycleStatus.FILLED: 4,
+    OrderLifecycleStatus.CANCELED: 4,
+    OrderLifecycleStatus.REJECTED: 4,
+    OrderLifecycleStatus.EXPIRED: 4,
+}
+
+
+def _select_authoritative_history_row(
+    rows: Sequence[Mapping[str, Any]],
+) -> Mapping[str, Any]:
+    """Select the authoritative latest row from `orders/history` regardless of row sort order."""
+    best_row = rows[-1]
+    best_key: tuple[int, Decimal, float, int] | None = None
+    for idx, row in enumerate(rows):
+        raw_orig = row.get("quantity") if row.get("quantity") is not None else row.get("qty")
+        raw_fill = (
+            row.get("filledQuantity")
+            if row.get("filledQuantity") is not None
+            else row.get("fillshares")
+        )
+        orig_qty = to_decimal(raw_orig, "0")
+        filled_qty = to_decimal(raw_fill, "0")
+        raw_status = (
+            row.get("orderStatus")
+            if row.get("orderStatus") is not None
+            else (
+                row.get("status")
+                if str(row.get("status") or "").strip().upper() not in {"", "OK", "SUCCESS"}
+                else None
+            )
+        )
+        st = map_aliceblue_lifecycle_status(raw_status, filled_qty=filled_qty, orig_qty=orig_qty)
+        ts_raw = (
+            row.get("exchangeUpdateTime")
+            or row.get("brokerUpdateTime")
+            or row.get("orderTime")
+            or row.get("requestTime")
+            or row.get("exch_tm")
+        )
+        ts_sec = parse_aliceblue_timestamp_utc(ts_raw).timestamp() if ts_raw else 0.0
+        cand_key = (_HISTORY_LIFECYCLE_RANK.get(st, 0), filled_qty, ts_sec, idx)
+        if best_key is None or cand_key >= best_key:
+            best_key = cand_key
+            best_row = row
+    return best_row
 
 
 class AliceBlueLiveRouteDriver(AliceBluePaperExecutionMixin):
@@ -256,7 +309,7 @@ class AliceBlueLiveRouteDriver(AliceBluePaperExecutionMixin):
         self._tickers: OrderedDict[str, TickerSnapshot] = OrderedDict()
         self._books: OrderedDict[str, OrderBookSnapshot] = OrderedDict()
         self._depth_frames: OrderedDict[str, dict[str, Any]] = OrderedDict()
-        self._bars: dict[tuple[str, str], tuple[BarSnapshot, ...]] = {}
+        self._bars: OrderedDict[tuple[str, str], tuple[BarSnapshot, ...]] = OrderedDict()
         self._subscribed: set[str] = set()
 
         # Local paper state
@@ -346,8 +399,8 @@ class AliceBlueLiveRouteDriver(AliceBluePaperExecutionMixin):
 
     @staticmethod
     def _cache_put_locked(
-        cache: OrderedDict[str, _T],
-        key: str,
+        cache: OrderedDict[_K, _T],
+        key: _K,
         value: _T,
     ) -> None:
         cache[key] = value
@@ -502,7 +555,7 @@ class AliceBlueLiveRouteDriver(AliceBluePaperExecutionMixin):
     def seed_bars(self, symbol: str, timeframe: str, bars: Sequence[BarSnapshot]) -> None:
         canon = self.canonical_symbol(symbol)
         with self._lock:
-            self._bars[(canon, timeframe.strip().lower())] = tuple(bars)
+            self._cache_put_locked(self._bars, (canon, timeframe.strip().lower()), tuple(bars))
 
     def seed_balances(self, balances: Sequence[BalanceSnapshot]) -> None:
         with self._lock:
@@ -779,6 +832,11 @@ class AliceBlueLiveRouteDriver(AliceBluePaperExecutionMixin):
             payload = self._unwrap_remote_payload(resp, reason="bars_unavailable")
             rows = extract_result_rows(payload)
             norm_tf = str(resp.get_extra_data().get("timeframe") or timeframe)
+            tf_key = norm_tf.strip().lower()
+            bar_duration = (
+                timedelta(days=1) if tf_key in {"1d", "d", "day"} else timedelta(minutes=1)
+            )
+            now_utc = datetime.now(UTC)
             bars_list: list[BarSnapshot] = []
             for row in rows:
                 o_dec = to_decimal(row.get("open"), "0")
@@ -786,24 +844,36 @@ class AliceBlueLiveRouteDriver(AliceBluePaperExecutionMixin):
                 l_dec = to_decimal(row.get("low"), "0")
                 c_dec = to_decimal(row.get("close"), "0")
                 v_dec = to_decimal(row.get("volume"), "0")
-                if o_dec <= Decimal("0") or c_dec <= Decimal("0"):
+                if (
+                    o_dec <= Decimal("0")
+                    or h_dec <= Decimal("0")
+                    or l_dec <= Decimal("0")
+                    or c_dec <= Decimal("0")
+                    or v_dec < Decimal("0")
+                ):
                     continue
+                if h_dec < max(o_dec, c_dec) or l_dec > min(o_dec, c_dec) or h_dec < l_dec:
+                    continue
+                open_time_utc = parse_aliceblue_timestamp_utc(row.get("time"))
                 bars_list.append(
                     BarSnapshot(
                         route=self.descriptor.route_key,
                         symbol=canon,
                         timeframe=norm_tf,
-                        open_time_utc=parse_aliceblue_timestamp_utc(row.get("time")),
+                        open_time_utc=open_time_utc,
                         open=o_dec,
                         high=h_dec,
                         low=l_dec,
                         close=c_dec,
                         volume=v_dec,
-                        is_closed=True,
+                        is_closed=(open_time_utc + bar_duration) <= now_utc,
                     )
                 )
             bars_list.sort(key=lambda b: b.open_time_utc)
-            return tuple(bars_list[-bounded:])
+            result = tuple(bars_list[-bounded:])
+            with self._lock:
+                self._cache_put_locked(self._bars, (canon, tf_key), result)
+            return result
 
         with self._lock:
             seeded = self._bars.get((canon, timeframe.strip().lower()))
@@ -980,9 +1050,9 @@ class AliceBlueLiveRouteDriver(AliceBluePaperExecutionMixin):
                 continue
             nse_id = row.get("nseInstrumentId")
             bse_id = row.get("bseInstrumentId")
-            if nse_id not in (None, "", 0, "0"):
+            if not isinstance(nse_id, bool) and nse_id not in (None, "", 0, "0"):
                 canon = f"NSE:{int(to_decimal(nse_id, '0'))}"
-            elif bse_id not in (None, "", 0, "0"):
+            elif not isinstance(bse_id, bool) and bse_id not in (None, "", 0, "0"):
                 canon = f"BSE:{int(to_decimal(bse_id, '0'))}"
             else:
                 continue
@@ -1028,28 +1098,46 @@ class AliceBlueLiveRouteDriver(AliceBluePaperExecutionMixin):
                 resp, reason="open_orders_unavailable", allow_empty=True
             )
             rows = extract_result_rows(payload)
+            expected_uid = self._feed.user_id.strip().upper()
             active: list[OrderSnapshot] = []
             for row in rows:
-                exch = str(row.get("exchange") or "NSE").strip().upper()
-                inst_id = row.get("instrumentId") or 22
+                row_client = str(row.get("clientId") or "").strip().upper()
+                if row_client and expected_uid and row_client != expected_uid:
+                    continue
                 boid = str(row.get("brokerOrderId") or "").strip()
-                if not boid:
+                if not boid or isinstance(row.get("brokerOrderId"), bool):
+                    continue
+                tracked = self._direct_writer.lookup_tracked_order(
+                    order_id=boid, account_id=account_id
+                )
+                exch = str(row.get("exchange") or "").strip().upper()
+                raw_inst = row.get("instrumentId")
+                inst_str = "" if isinstance(raw_inst, bool) else str(raw_inst or "").strip()
+                if exch and inst_str.isdigit() and int(inst_str) > 0:
+                    sym_fb = f"{exch}:{inst_str}"
+                elif tracked is not None:
+                    sym_fb = tracked.symbol
+                else:
                     continue
                 tag_str = str(row.get("orderTag") or "").strip() or None
                 coid = self._direct_writer.lookup_client_order_id(
                     boid, tag=tag_str, account_id=account_id
                 )
                 strat = self._direct_writer.lookup_strategy_id(boid)
-                snap = project_aliceblue_order_snapshot(
-                    row,
-                    route=self.descriptor.route_key,
-                    account_id=account_id,
-                    codec=self._codec,
-                    symbol_fallback=f"{exch}:{inst_id}",
-                    fallback_order_id=boid,
-                    client_order_id=coid,
-                    strategy_id=strat,
-                )
+                try:
+                    snap = project_aliceblue_order_snapshot(
+                        row,
+                        route=self.descriptor.route_key,
+                        account_id=account_id,
+                        codec=self._codec,
+                        symbol_fallback=sym_fb,
+                        fallback_order_id=boid,
+                        client_order_id=coid,
+                        strategy_id=strat,
+                    )
+                except ContractError:
+                    continue
+                self._direct_writer.reconcile_order_snapshot(snap)
                 if snap.status in {
                     OrderLifecycleStatus.SUBMITTED,
                     OrderLifecycleStatus.OPEN,
@@ -1212,7 +1300,7 @@ class AliceBlueLiveRouteDriver(AliceBluePaperExecutionMixin):
                 rows = extract_result_rows(payload)
                 if not rows:
                     return None
-                latest_row = rows[-1]
+                latest_row = _select_authoritative_history_row(rows)
                 tag_raw = str(latest_row.get("orderTag") or "").strip() or None
                 coid = coid_clean or self._direct_writer.lookup_client_order_id(
                     target_oid, tag=tag_raw, account_id=account_id
@@ -1228,26 +1316,43 @@ class AliceBlueLiveRouteDriver(AliceBluePaperExecutionMixin):
                     client_order_id=coid,
                     strategy_id=strat,
                 )
-                return snap if snap.symbol == canon else None
+                if snap.symbol != canon:
+                    return None
+                self._direct_writer.reconcile_order_snapshot(snap)
+                return snap
 
             book_resp = self._call_remote_read("orderbook_unavailable", self._feed.get_order_book)
             book_payload = self._unwrap_remote_payload(
                 book_resp, reason="orderbook_unavailable", allow_empty=True
             )
+            expected_uid = self._feed.user_id.strip().upper()
+            derived_tag = derive_aliceblue_order_tag(coid_clean) if coid_clean else ""
+            candidate_tags = {t for t in (coid_clean or "", derived_tag) if t}
             for row in extract_result_rows(book_payload):
+                row_client = str(row.get("clientId") or "").strip().upper()
+                if row_client and expected_uid and row_client != expected_uid:
+                    continue
                 row_tag = str(row.get("orderTag") or "").strip()
-                if coid_clean and row_tag == coid_clean:
+                if candidate_tags and row_tag in candidate_tags:
                     boid = str(row.get("brokerOrderId") or "").strip()
+                    if not boid:
+                        continue
+                    exch = str(row.get("exchange") or "").strip().upper()
+                    raw_inst = row.get("instrumentId")
+                    inst_str = "" if isinstance(raw_inst, bool) else str(raw_inst or "").strip()
+                    if not exch or not inst_str.isdigit() or int(inst_str) <= 0:
+                        continue
                     snap = project_aliceblue_order_snapshot(
                         row,
                         route=self.descriptor.route_key,
                         account_id=account_id,
                         codec=self._codec,
-                        symbol_fallback=canon,
+                        symbol_fallback=f"{exch}:{inst_str}",
                         fallback_order_id=boid,
                         client_order_id=coid_clean,
                     )
                     if snap.symbol == canon:
+                        self._direct_writer.reconcile_order_snapshot(snap)
                         return snap
             return None
 

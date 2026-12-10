@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
@@ -25,6 +25,7 @@ from bt_api_base.contracts.write_safety import WriteAdmissionGrant, WriteStatus
 from bt_api_aliceblue.feeds.stock import AliceBlueRequestDataStock
 from bt_api_aliceblue.live_route_driver import AliceBlueLiveRouteDriver
 from bt_api_aliceblue.manifest import build_manifest
+from bt_api_aliceblue.normalization import derive_aliceblue_order_tag
 from bt_api_aliceblue.symbol_codec import build_default_aliceblue_specs
 from bt_api_aliceblue.typed_ports import (
     create_aliceblue_account_session_port,
@@ -458,6 +459,8 @@ def test_l2_bt_api_discovery_and_session_integration() -> None:
 def test_bhs02_backend_isolation_write_fence_and_env_credential_scoping(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    import asyncio
+
     import httpx as _httpx
 
     manifest = build_manifest()
@@ -483,8 +486,6 @@ def test_bhs02_backend_isolation_write_fence_and_env_credential_scoping(
         sb_feed.disconnect()
 
     # 2. Live route with Mock sync_transport + real AsyncHTTPTransport still triggers write fence!
-    import asyncio
-
     real_async_t = _httpx.AsyncHTTPTransport()
     hybrid_feed = AliceBlueRequestDataStock(
         environment="live",
@@ -540,3 +541,160 @@ def test_bhs02_backend_isolation_write_fence_and_env_credential_scoping(
         assert sandbox_scoped.user_id == DEMO_USER_ID
     finally:
         sandbox_scoped.disconnect()
+
+
+def test_bhs05_bars_ohlc_is_closed_reverse_history_hashed_tag_and_reconciliation() -> None:
+    manifest = build_manifest()
+    desc = manifest.routes["ALICEBLUE___STK"]
+
+    now_utc = datetime.now(UTC)
+    closed_epoch_ms = int((now_utc - timedelta(minutes=5)).timestamp() * 1000)
+    open_epoch_ms = int((now_utc - timedelta(seconds=10)).timestamp() * 1000)
+    long_coid = "strategy-alpha:" + ("x" * 64)
+    hashed_tag = derive_aliceblue_order_tag(long_coid)
+    assert hashed_tag.startswith("bt-") and len(hashed_tag) <= 50
+
+    feed = AliceBlueRequestDataStock(
+        environment="sandbox",
+        custom_rest_url=SANDBOX_TEST_BASE_URL,
+        user_id=DEMO_USER_ID,
+        user_session=DEMO_USER_SESSION,
+        transport=build_aliceblue_mock_transport(
+            overrides={
+                "/open-api/od/ChartAPIService/api/chart/history": {
+                    "status": "Ok",
+                    "result": [
+                        # Valid closed bar
+                        {
+                            "time": closed_epoch_ms,
+                            "open": "1350.00",
+                            "high": "1355.00",
+                            "low": "1348.00",
+                            "close": "1352.00",
+                            "volume": "1200",
+                        },
+                        # Malformed OHLC (high < open) -> must be filtered out
+                        {
+                            "time": closed_epoch_ms + 60000,
+                            "open": "1352.00",
+                            "high": "1340.00",
+                            "low": "1348.00",
+                            "close": "1351.00",
+                            "volume": "500",
+                        },
+                        # Unclosed active bar -> is_closed must be False
+                        {
+                            "time": open_epoch_ms,
+                            "open": "1352.00",
+                            "high": "1356.00",
+                            "low": "1351.00",
+                            "close": "1354.50",
+                            "volume": "300",
+                        },
+                    ],
+                },
+                # Reverse-ordered orders/history: newest COMPLETE first, oldest SUBMITTED last
+                "/open-api/od/v1/orders/history": {
+                    "status": "Ok",
+                    "result": [
+                        {
+                            "brokerOrderId": "26081900099901",
+                            "exchange": "NSE",
+                            "instrumentId": "22",
+                            "transactionType": "BUY",
+                            "orderType": "LIMIT",
+                            "quantity": "25",
+                            "filledQuantity": "25",
+                            "price": "1350.00",
+                            "averageTradedPrice": "1349.80",
+                            "orderStatus": "COMPLETE",
+                            "orderTag": hashed_tag,
+                            "exchangeUpdateTime": "19-08-2026 10:25:05",
+                        },
+                        {
+                            "brokerOrderId": "26081900099901",
+                            "exchange": "NSE",
+                            "instrumentId": "22",
+                            "transactionType": "BUY",
+                            "orderType": "LIMIT",
+                            "quantity": "25",
+                            "filledQuantity": "0",
+                            "price": "1350.00",
+                            "orderStatus": "PUT ORDER REQ RECEIVED",
+                            "orderTag": hashed_tag,
+                            "exchangeUpdateTime": "19-08-2026 10:25:01",
+                        },
+                    ],
+                },
+                "/open-api/od/v1/orders/book": {
+                    "status": "Ok",
+                    "result": [
+                        # Foreign clientId row -> must be ignored
+                        {
+                            "clientId": "OTHER999",
+                            "brokerOrderId": "26081900088888",
+                            "exchange": "NSE",
+                            "instrumentId": "22",
+                            "transactionType": "BUY",
+                            "orderType": "LIMIT",
+                            "quantity": "10",
+                            "filledQuantity": "0",
+                            "price": "1350.00",
+                            "orderStatus": "OPEN",
+                            "orderTag": hashed_tag,
+                        },
+                        # Own order with hashed orderTag (>50-char client_order_id)
+                        {
+                            "clientId": DEMO_USER_ID,
+                            "brokerOrderId": "26081900099901",
+                            "exchange": "NSE",
+                            "instrumentId": "22",
+                            "transactionType": "BUY",
+                            "orderType": "LIMIT",
+                            "quantity": "25",
+                            "filledQuantity": "0",
+                            "price": "1350.00",
+                            "orderStatus": "OPEN",
+                            "orderTag": hashed_tag,
+                        },
+                    ],
+                },
+            }
+        ),
+    )
+    with AliceBlueLiveRouteDriver(
+        manifest=manifest,
+        descriptor=desc,
+        route_config=_StubRouteConfig(environment="sandbox", write_enabled=True),
+        feed=feed,
+    ) as driver:
+        # 1. Malformed OHLC dropped, closed bar is_closed=True, active bar is_closed=False
+        bars = driver.get_bars("NSE:22", "1m", limit=10)
+        assert len(bars) == 2
+        assert bars[0].is_closed is True
+        assert bars[1].is_closed is False
+
+        # 2. Hashed orderTag fallback finds >50-char client_order_id and ignores OTHER999
+        open_orders = driver.fetch_open_orders(DEMO_USER_ID)
+        assert len(open_orders) == 1
+        assert open_orders[0].order_id == "26081900099901"
+
+        found_by_coid = driver.get_order(DEMO_USER_ID, "NSE:22", client_order_id=long_coid)
+        assert found_by_coid is not None
+        assert found_by_coid.order_id == "26081900099901"
+
+        # 3. Reverse-ordered orders/history picks COMPLETE (not PUT ORDER REQ RECEIVED)
+        #    and reconciles DirectWriter cache so subsequent cancel is rejected pre-wire!
+        hist_snap = driver.get_order(DEMO_USER_ID, "NSE:22", order_id="26081900099901")
+        assert hist_snap is not None
+        assert hist_snap.status == OrderLifecycleStatus.FILLED
+        assert hist_snap.filled_quantity == Decimal("25")
+
+        can_grant = _issue_driver_grant(driver, intent_id="bhs05-can", client_order_id="bhs05-c1")
+        can_out = driver.send_single_write(
+            can_grant,
+            "cancel_order",
+            CancelOrderRequest(symbol="NSE:22", order_id="26081900099901"),
+        )
+        assert can_out.status == WriteStatus.DEFINITE_REJECT
+        assert can_out.error_code == "EC997"
